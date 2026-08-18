@@ -1,10 +1,11 @@
 "use server";
 
-import { spawn } from "node:child_process";
-import path from "node:path";
-
 import { revalidatePath } from "next/cache";
 
+import { redirect } from "next/navigation";
+
+import { fetchGmailAccount, requestScan } from "@/lib/accounts";
+import { createAuthClient, requireUser } from "@/lib/auth";
 import { fetchLastScan } from "@/lib/queries";
 import { getSupabase } from "@/lib/supabase";
 import {
@@ -28,7 +29,9 @@ import {
  *
  * Server Actions accept whatever the network sends, so every value is checked
  * against its allowed set before it reaches the database rather than trusting
- * the form that produced it.
+ * the form that produced it. The same goes for who is asking: the owner is read
+ * from the session on the server, never from the payload, because a form field
+ * saying whose task this is would be a field an attacker gets to fill in.
  *
  * Each write sets manually_edited, which is what stops a later scan from
  * overwriting a human decision (see the ON CONFLICT clause in db.py).
@@ -54,47 +57,70 @@ function requireOneOf<T extends string>(
   return candidate;
 }
 
-async function applyUpdate(id: string, patch: Record<string, unknown>) {
+/**
+ * The single write path for task edits.
+ *
+ * Scoped by user_id as well as id, and the result is read back rather than
+ * trusted. Both halves matter: the secret key bypasses row level security, so
+ * without the user_id filter any signed-in person could edit any task by
+ * guessing a uuid — and an `update` that matches nothing is not an error in
+ * PostgREST, it succeeds having changed zero rows. Selecting the id back is how
+ * "that task is not yours" is told apart from "that worked".
+ */
+async function applyUpdate(
+  uid: string,
+  id: string,
+  patch: Record<string, unknown>,
+) {
   const supabase = getSupabase();
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("tasks")
     .update({ ...patch, manually_edited: true })
-    .eq("id", id);
+    .eq("id", id)
+    .eq("user_id", uid)
+    .select("id");
 
   if (error) throw new Error(error.message);
+  if (!data || data.length === 0) {
+    throw new Error("That task does not exist, or is not yours.");
+  }
 
   revalidatePath("/");
   revalidatePath(`/task/${id}`);
 }
 
 export async function updateStatus(formData: FormData) {
+  const { id: uid } = await requireUser();
   const id = requireId(formData.get("id"));
   const status = requireOneOf<Status>(formData.get("status"), STATUSES, "status");
-  await applyUpdate(id, { status });
+  await applyUpdate(uid, id, { status });
 }
 
 export async function updatePriority(formData: FormData) {
+  const { id: uid } = await requireUser();
   const id = requireId(formData.get("id"));
   const urgency = requireOneOf<Urgency>(formData.get("urgency"), URGENCIES, "urgency");
   const impact = requireOneOf<Impact>(formData.get("impact"), IMPACTS, "impact");
-  await applyUpdate(id, { urgency, impact });
+  await applyUpdate(uid, id, { urgency, impact });
 }
 
 export async function updateCategory(formData: FormData) {
+  const { id: uid } = await requireUser();
   const id = requireId(formData.get("id"));
   const category = requireOneOf<Category>(
     formData.get("category"),
     CATEGORIES,
     "category",
   );
-  await applyUpdate(id, { category });
+  await applyUpdate(uid, id, { category });
 }
 
 export async function updateNotes(formData: FormData) {
+  const { id: uid } = await requireUser();
   const id = requireId(formData.get("id"));
   // Bounded so a stray paste cannot write an unbounded blob.
   const notes = String(formData.get("notes") ?? "").slice(0, 5000);
-  await applyUpdate(id, { notes });
+  await applyUpdate(uid, id, { notes });
 }
 
 export type MoveResult = { moved: true } | { moved: false; reason: string };
@@ -109,7 +135,9 @@ export type MoveResult = { moved: true } | { moved: false; reason: string };
  * The current pair is read here rather than sent by the browser. The board is a
  * snapshot — a scan or another tab can have changed the row since it rendered —
  * and preserving the axis the drop does not touch is only meaningful if it
- * preserves the row of record, not what the page happened to show.
+ * preserves the row of record, not what the page happened to show. That read is
+ * scoped to the owner too, or it would answer questions about other people's
+ * tasks for anyone willing to guess a uuid.
  *
  * Unlike the form actions this one returns its failures instead of throwing:
  * the caller is a drag gesture holding an optimistic card, and it needs to be
@@ -125,11 +153,13 @@ export async function moveTaskToBucket(
   }
 
   try {
+    const { id: uid } = await requireUser();
     const supabase = getSupabase();
     const { data, error } = await supabase
       .from("tasks")
       .select("urgency, impact, priority_bucket")
       .eq("id", id)
+      .eq("user_id", uid)
       .maybeSingle();
 
     if (error) throw new Error(error.message);
@@ -142,7 +172,7 @@ export async function moveTaskToBucket(
     // manually_edited for it.
     if (current.priority_bucket === bucket) return { moved: true };
 
-    await applyUpdate(id, priorityForBucket(bucket, current));
+    await applyUpdate(uid, id, priorityForBucket(bucket, current));
     return { moved: true };
   } catch (error) {
     return {
@@ -153,57 +183,54 @@ export async function moveTaskToBucket(
 }
 
 export async function dismissTask(formData: FormData) {
+  const { id: uid } = await requireUser();
   const id = requireId(formData.get("id"));
-  await applyUpdate(id, { status: "wont_do" });
+  await applyUpdate(uid, id, { status: "wont_do" });
 }
 
 /**
  * Scanning.
  *
- * The scanner is a Python CLI on this machine, so starting it is a request to
- * the operating system rather than a network call — no HTTP service in between.
- * That only holds while the two live together: deployed, this action is the one
- * piece that has to be replaced (see README > Scheduling).
+ * Pressing the button queues a request; a worker elsewhere picks it up. It used
+ * to spawn the Python CLI directly, which worked only while the board and the
+ * scanner shared a machine — and stopped being possible the moment each user
+ * had their own mailbox to scan, since a hosted board has no local scanner and
+ * no local token.
  *
- * Everything else about the feature travels through scan_runs, which is why the
- * progress bar itself would survive that move untouched.
+ * Everything else about the feature was already built for this: progress
+ * travels through scan_runs, and ScanPanel polls the database rather than a
+ * process. Only the trigger had to change.
  */
-
-const SCANNER_DIR =
-  process.env.SCANNER_PATH ?? path.resolve(process.cwd(), "..", "scanner");
 
 export type ScanTrigger =
   | { started: true }
   | { started: false; reason: string };
 
 export async function startScan(): Promise<ScanTrigger> {
-  // Refusing while another scan is in flight is not politeness — two scanners
-  // racing can advance the watermark past mail neither has processed, which is
-  // the bug that stranded 23 emails in August 2026. launchd already refuses to
-  // start a second copy of its own job, but it cannot see a button press.
-  const current = await fetchLastScan();
+  const { id: uid } = await requireUser();
+
+  // Refusing while a scan is in flight is not politeness — two scanners racing
+  // can advance the watermark past mail neither has processed, which is the bug
+  // that stranded 23 emails in August 2026. The lock is per user now: one
+  // person's scan has no bearing on anyone else's.
+  const current = await fetchLastScan(uid);
   if (isScanActive(current)) {
     return { started: false, reason: "A scan is already running." };
   }
 
-  const python = path.join(SCANNER_DIR, ".venv", "bin", "python");
+  const account = await fetchGmailAccount(uid);
+  if (!account) {
+    return { started: false, reason: "Connect your Gmail account first." };
+  }
+  if (account.needs_reconsent) {
+    return {
+      started: false,
+      reason: "Gmail access has expired. Reconnect to scan again.",
+    };
+  }
 
   try {
-    // Detached with no pipes: a scan runs for minutes and must outlive this
-    // request. Nothing reads its output — progress arrives through the database,
-    // and the exit status lands in scan_runs.error.
-    const child = spawn(python, ["-m", "taskflow", "scan"], {
-      cwd: SCANNER_DIR,
-      detached: true,
-      stdio: "ignore",
-      env: { ...process.env, PYTHONUNBUFFERED: "1" },
-    });
-
-    child.unref();
-
-    if (child.pid === undefined) {
-      return { started: false, reason: "Could not start the scanner process." };
-    }
+    await requestScan(uid);
   } catch (error) {
     return {
       started: false,
@@ -225,11 +252,18 @@ export async function getScanStatus(): Promise<{
   run: ScanRun | null;
   active: boolean;
 }> {
-  const run = await fetchLastScan();
+  const { id: uid } = await requireUser();
+  const run = await fetchLastScan(uid);
   return { run, active: isScanActive(run) };
 }
 
 /** Pull fresh task rows onto the board once a scan finishes. */
 export async function refreshBoard() {
   revalidatePath("/");
+}
+
+export async function signOut() {
+  const supabase = await createAuthClient();
+  await supabase.auth.signOut();
+  redirect("/login");
 }

@@ -8,6 +8,9 @@
     python -m taskflow show <id>   full detail for one task
     python -m taskflow done <id>   mark a task done
     python -m taskflow map         backfill file suggestions
+
+    python -m taskflow backfill-user --email <address>
+                                   claim pre-sign-in rows for a user
 """
 
 from __future__ import annotations
@@ -274,6 +277,109 @@ def init_db_cmd() -> None:
 
     for name in applied:
         click.secho(f"applied {name}", fg="green")
+
+
+@cli.command("backfill-user")
+@click.option("--email", required=True, help="The signed-in Google address to claim rows for.")
+@click.option("--dry-run", is_flag=True, help="Report what would change and stop.")
+@click.option(
+    "--purge-duplicates",
+    is_flag=True,
+    help="Delete leftover rows the account already has a copy of.",
+)
+def backfill_user_cmd(email: str, dry_run: bool, purge_duplicates: bool) -> None:
+    """Assign pre-sign-in rows to a user.
+
+    Everything scanned before sign-in existed has no owner, and belongs to
+    whoever was running the scanner. Run this once, after that person has signed
+    in to the board for the first time — the account has to exist before its
+    rows can point at it, which is why this is a command and not a migration.
+    """
+    try:
+        settings = load_settings(require_api_key=False)
+        with db.connect(settings) as conn:
+            try:
+                user_id = db.user_id_for_email(conn, email)
+            except Exception as exc:  # noqa: BLE001
+                _fail(
+                    f"could not read auth.users: {exc}\n\n"
+                    "This command only works against Supabase, where sign-in "
+                    "lives. A plain Postgres database has no auth schema."
+                )
+                return
+
+            if user_id is None:
+                _fail(
+                    f"no signed-in user found for {email}.\n\n"
+                    "Sign in to the board with that Google account first — the "
+                    "account is created on first sign-in, and this command "
+                    "needs its id to point the old rows at."
+                )
+                return
+
+            before = db.unowned_row_counts(conn)
+            total = sum(before.values())
+            if total == 0:
+                click.secho("Nothing to do — every row already has an owner.", fg="green")
+                return
+
+            click.echo(f"{email} is {user_id}")
+            for table, n in before.items():
+                click.echo(f"  {n:>6} unowned in {table}")
+
+            if dry_run:
+                conflicts = db.purge_unowned_duplicates(conn, user_id, dry_run=True)
+                blocked = sum(conflicts.values())
+                if blocked:
+                    click.secho(
+                        f"\n{blocked} of these already exist under this account and "
+                        "would be left behind.\nRe-run with --purge-duplicates to "
+                        "delete the older copies.",
+                        fg="yellow",
+                    )
+                click.echo("\nDry run — nothing was changed.")
+                return
+
+            moved = db.backfill_user_id(conn, user_id)
+            for table, n in moved.items():
+                click.secho(f"  claimed {n} in {table}", fg="green")
+
+            left = db.unowned_row_counts(conn)
+            if sum(left.values()) == 0:
+                click.secho("\nEvery row now has an owner.", fg="green")
+                return
+
+            # Left behind because claiming them would collide with a row the
+            # account already has — the same message scanned twice, once before
+            # sign-in and once after.
+            click.secho(
+                f"\n{sum(left.values())} rows were left unowned because this "
+                "account already has a copy of them:",
+                fg="yellow",
+            )
+            for table, n in left.items():
+                if n:
+                    click.echo(f"  {n:>6} in {table}")
+
+            if not purge_duplicates:
+                click.echo(
+                    "\nThe copies under your account are the newer ones. Delete "
+                    "the older duplicates with:\n"
+                    f"    python -m taskflow backfill-user --email {email} "
+                    "--purge-duplicates"
+                )
+                return
+
+            purged = db.purge_unowned_duplicates(conn, user_id)
+            for table, n in purged.items():
+                if n:
+                    click.secho(f"  deleted {n} duplicate rows from {table}", fg="green")
+            click.secho("\nEvery row now has an owner.", fg="green")
+
+    except ConfigError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"backfill failed: {exc}")
 
 
 @cli.command()

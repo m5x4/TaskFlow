@@ -10,6 +10,7 @@ import {
 } from "@/components/Badges";
 import { SetupNotice } from "@/components/SetupNotice";
 import { TaskControls } from "@/components/TaskControls";
+import { requireUser } from "@/lib/auth";
 import { fetchTask } from "@/lib/queries";
 import { isConfigured } from "@/lib/supabase";
 import { BUCKETS, gmailUrl, relativeTime } from "@/lib/types";
@@ -30,8 +31,13 @@ export default async function TaskPage({
     );
   }
 
+  const user = await requireUser();
   const { id } = await params;
-  const task = await fetchTask(id);
+
+  // Scoped to the owner, so someone else's task is indistinguishable from one
+  // that does not exist. Deliberately the same 404 either way: a distinct
+  // "not yours" would confirm the id belongs to somebody.
+  const task = await fetchTask(user.id, id);
   if (!task) notFound();
 
   const email = task.emails;
