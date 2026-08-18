@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --experimental-strip-types test_types.mts"
+    "test": "node --experimental-strip-types test_types.mts && node --experimental-strip-types test_crypto.mts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

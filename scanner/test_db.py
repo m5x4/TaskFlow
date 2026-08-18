@@ -17,6 +17,7 @@ and recreate the database between runs.
 
 import os
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -184,6 +185,170 @@ with db.connect(S) as conn:
     need = db.tasks_needing_files(conn)
     check("only tasks lacking files are listed",
           all("id" in t for t in need) and len(need) > 0)
+
+    # -----------------------------------------------------------------------
+    # Multi-user isolation.
+    #
+    # Everything above runs with user_id NULL — the single-user era, which must
+    # keep behaving exactly as it did. What follows adds two owners and checks
+    # that the things which used to be global are now per-user.
+    #
+    # These uuids are invented rather than read from auth.users: that schema
+    # does not exist on a plain Postgres container, so migration 002's foreign
+    # keys were skipped here and any uuid is accepted. On Supabase the FK is
+    # real and only a genuine auth user id would pass.
+    # -----------------------------------------------------------------------
+    ALICE = uuid.UUID("11111111-1111-4111-8111-111111111111")
+    BOB   = uuid.UUID("22222222-2222-4222-8222-222222222222")
+
+    print("\nTwo users receiving the same message")
+    # The case that made migration 002 rescope the unique constraints: one
+    # newsletter, one Gmail message id, two mailboxes.
+    a_eid = db.upsert_email(conn, mail("shared-1", "th-1", "Newsletter"), True, ALICE)
+    b_eid = db.upsert_email(conn, mail("shared-1", "th-1", "Newsletter"), True, BOB)
+    conn.commit()
+    check("the same gmail id stores once per user", a_eid != b_eid)
+    check("alice's row is still hers",
+          db.upsert_email(conn, mail("shared-1", "th-1", "Newsletter"), True, ALICE) == a_eid)
+    conn.commit()
+
+    null_eid = db.upsert_email(conn, mail("shared-1", "th-1", "Newsletter"), True)
+    conn.commit()
+    check("an unowned row is distinct from both", null_eid not in (a_eid, b_eid))
+
+    print("\nPer-user task dedupe")
+    shared_fp = fingerprint("Fix the newsletter link", "th-1")
+    a_tid, a_new = db.upsert_task(conn, a_eid, task("Fix the newsletter link", "high", "high"),
+                                  shared_fp, ALICE)
+    b_tid, b_new = db.upsert_task(conn, b_eid, task("Fix the newsletter link", "high", "high"),
+                                  shared_fp, BOB)
+    conn.commit()
+    check("an identical fingerprint creates a task per user", a_tid != b_tid)
+    check("both were created, neither deduped away", a_new and b_new)
+
+    # The manual-edit guard has to hold per user too: Bob re-scanning must not
+    # reach across and refresh a decision Alice made.
+    with conn.cursor() as cur:
+        cur.execute("update tasks set urgency='critical', manually_edited=true where id=%s",
+                    (a_tid,))
+    conn.commit()
+    db.upsert_task(conn, b_eid, task("Fix the newsletter link", "low", "low"), shared_fp, BOB)
+    conn.commit()
+    check("alice's edit survives bob's scan",
+          db.get_task(conn, str(a_tid), ALICE)["urgency"] == "critical")
+    check("bob's own task did update",
+          db.get_task(conn, str(b_tid), BOB)["urgency"] == "low")
+
+    print("\nReads are scoped to their owner")
+    check("alice cannot read bob's task", db.get_task(conn, str(b_tid), ALICE) is None)
+    check("an unowned reader cannot read alice's task", db.get_task(conn, str(a_tid)) is None)
+    check("alice's list holds only her rows",
+          [str(r["id"]) for r in db.list_tasks(conn, user_id=ALICE)] == [str(a_tid)])
+    check("the unowned list never grew",
+          all(str(r["id"]) not in (str(a_tid), str(b_tid)) for r in db.list_tasks(conn)))
+
+    check("seen ids are per user",
+          db.seen_message_ids(conn, ["shared-1"], ALICE) == {"shared-1"}
+          and db.seen_message_ids(conn, ["shared-1"], uuid.uuid4()) == set())
+
+    print("\nWrites are scoped to their owner")
+    check("alice cannot close bob's task", not db.set_status(conn, str(b_tid), "done", ALICE))
+    check("...and it is still open", db.get_task(conn, str(b_tid), BOB)["status"] == "open")
+    check("bob can close his own", db.set_status(conn, str(b_tid), "done", BOB))
+
+    print("\nPer-user watermark")
+    check("a new user has no watermark", db.last_covered_epoch(conn, ALICE) is None)
+    a_run = db.start_scan_run(conn, user_id=ALICE, progress_total=1)
+    db.finish_scan_run(conn, a_run, emails_seen=3, emails_skipped=0, tasks_created=1,
+                       tasks_updated=0, covered_through_epoch=1800000000)
+    check("alice's run sets her watermark", db.last_covered_epoch(conn, ALICE) == 1800000000)
+    check("...and not bob's", db.last_covered_epoch(conn, BOB) is None)
+    # The invariant that matters most: a busy mailbox must not drag anyone
+    # else's resume point forward past mail they have never been offered.
+    check("...and not the unowned one", db.last_covered_epoch(conn) == 1700000000)
+
+    print("\nQuota accounting")
+    check("alice's recent emails are counted", db.emails_scanned_recently(conn, ALICE) == 3)
+    check("bob has spent nothing", db.emails_scanned_recently(conn, BOB) == 0)
+
+    print("\nAccounts")
+    db.upsert_gmail_account(conn, ALICE, email="alice@example.org",
+                            refresh_token_enc="v1:fake.fake")
+    acct = db.get_gmail_account(conn, ALICE)
+    check("account stored", acct is not None and acct["email"] == "alice@example.org")
+    check("token is stored as written", acct["refresh_token_enc"] == "v1:fake.fake")
+    check("a fresh account is not flagged", not acct["needs_reconsent"])
+    check("an unknown user has no account", db.get_gmail_account(conn, BOB) is None)
+
+    db.set_needs_reconsent(conn, ALICE)
+    check("reconsent flag set", db.get_gmail_account(conn, ALICE)["needs_reconsent"])
+    check("a flagged account is not a scan candidate",
+          all(r["user_id"] != ALICE for r in db.list_scan_candidates(conn)))
+
+    # Re-granting is exactly what the flag was asking for, so storing a new
+    # token has to clear it — otherwise reconnecting leaves you stuck.
+    db.upsert_gmail_account(conn, ALICE, email="alice@example.org",
+                            refresh_token_enc="v1:fresh.fresh")
+    check("a new token clears the flag",
+          not db.get_gmail_account(conn, ALICE)["needs_reconsent"])
+    candidates = db.list_scan_candidates(conn)
+    check("...and the account is offered again", any(r["user_id"] == ALICE for r in candidates))
+    check("candidates carry their last run",
+          next(r for r in candidates if r["user_id"] == ALICE)["last_run_id"] == a_run)
+
+    print("\nScan request queue")
+    with conn.cursor() as cur:
+        cur.execute("update gmail_accounts set scan_requested_at = now() where user_id = %s",
+                    (ALICE,))
+    conn.commit()
+    requested = db.get_gmail_account(conn, ALICE)["scan_requested_at"]
+    check("a request is visible to the worker", requested is not None)
+
+    # A press that lands mid-scan must survive: the worker only clears the
+    # timestamp it started from, so a newer one still triggers another pass.
+    db.clear_scan_request(conn, ALICE, requested_at=datetime.now(timezone.utc))
+    check("a request made after the run started is kept",
+          db.get_gmail_account(conn, ALICE)["scan_requested_at"] is not None)
+    db.clear_scan_request(conn, ALICE, requested_at=requested)
+    check("the served request is cleared",
+          db.get_gmail_account(conn, ALICE)["scan_requested_at"] is None)
+
+    print("\nBackfilling the single-user era")
+    # Bob is the awkward case on purpose: he already owns a copy of "shared-1"
+    # and of the shared fingerprint, because the unowned rows above were written
+    # with the same ids. That is the real production hazard — sign in, let a
+    # scan run under the new uuid, then backfill — and claiming those rows would
+    # violate the rescoped unique constraints and abort the whole backfill.
+    before = db.unowned_row_counts(conn)
+    check("there are unowned rows to claim", before["emails"] > 0)
+
+    moved = db.backfill_user_id(conn, BOB)
+    check("scan_runs are claimed outright", moved["scan_runs"] == before["scan_runs"])
+    check("the colliding email is left behind", moved["emails"] == before["emails"] - 1)
+
+    left = db.unowned_row_counts(conn)
+    check("exactly the duplicates remain", left["emails"] == 1)
+    check("bob still owns his original copy",
+          db.get_gmail_account(conn, BOB) is None
+          and db.seen_message_ids(conn, ["shared-1"], BOB) == {"shared-1"})
+    check("the old watermark is now bob's", db.last_covered_epoch(conn, BOB) == 1700000000)
+    check("...and alice's is untouched", db.last_covered_epoch(conn, ALICE) == 1800000000)
+
+    check("re-running claims nothing new", db.backfill_user_id(conn, BOB)
+          == {"emails": 0, "tasks": 0, "scan_runs": 0})
+
+    print("\nPurging the leftover duplicates")
+    preview = db.purge_unowned_duplicates(conn, BOB, dry_run=True)
+    check("a dry run reports what it would delete", preview["emails"] == 1)
+    check("...and deletes nothing", db.unowned_row_counts(conn)["emails"] == 1)
+
+    purged = db.purge_unowned_duplicates(conn, BOB)
+    check("the duplicate is gone", purged["emails"] == 1)
+    # Migration 005 cannot set user_id NOT NULL until this is true.
+    check("no unowned rows are left at all",
+          db.unowned_row_counts(conn) == {"emails": 0, "tasks": 0, "scan_runs": 0})
+    check("bob's own copy survived the purge",
+          db.seen_message_ids(conn, ["shared-1"], BOB) == {"shared-1"})
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
