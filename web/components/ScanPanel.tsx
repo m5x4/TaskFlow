@@ -24,14 +24,13 @@ const POLL_MS = 2000;
 const STARTING_POLL_MS = 750;
 
 /**
- * How long to believe a spawn that never produced a run row.
+ * How long to wait for a queued scan to become a run row.
  *
- * Python has to boot, connect to Postgres, refresh the Gmail token and list the
- * window before it touches scan_runs. The connect dominates: psycopg is given
- * connect_timeout=15 and Supabase resolves to three addresses, so a network that
- * blocks 5432 takes ~45s to fail. Waiting past that means the scanner has had a
- * full chance to give up on its own — timing out at 45s would race it and blame
- * the app for a network fault.
+ * The worker polls on WORKER_POLL_SECONDS (15 by default), then has to refresh
+ * the Gmail token and list the window before it touches scan_runs. So the floor
+ * is one poll interval plus startup, and this leaves room for several: timing
+ * out sooner would blame the app for a worker that was merely about to get
+ * there.
  */
 const START_TIMEOUT_MS = 90_000;
 
@@ -109,13 +108,12 @@ export function ScanPanel({
         } else if (Date.now() - startedAt.current > START_TIMEOUT_MS) {
           startedAt.current = null;
           setStarting(false);
-          // Ordered by what actually happens. A blocked 5432 is the common
-          // cause and the one the scanner cannot report itself, since writing
-          // the error would need the connection that is failing.
+          // The request is queued, not spawned, so the overwhelmingly likely
+          // cause is that nothing is polling for it. A worker that is running
+          // but broken reports itself through scan_runs.error instead.
           setError(
-            "The scanner started but never reached the database. " +
-              "Most likely it cannot reach Postgres on port 5432 — some " +
-              "networks block it. Run `doctor` in scanner/ to confirm.",
+            "The scan was queued but nothing picked it up. Check that " +
+              "`python -m taskflow worker` is running.",
           );
           busy = false;
         } else {
