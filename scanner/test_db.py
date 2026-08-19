@@ -53,9 +53,27 @@ def check(label, cond, detail=""):
     else:
         failed += 1; print(f"  FAIL  {label}" + (f" — {detail}" if detail else ""))
 
-print("\nMigration idempotency")
-db.init_db(S)
-check("re-applying migrations does not error", True)
+# The suite walks the same upgrade path a real installation does, because the
+# interesting behaviour is in the transition. Migrations 001-004 first: that is
+# the world where user_id is nullable and rows written before sign-in have no
+# owner. Migration 005 is applied near the end, once the backfill has given
+# every row an owner, and the checks after it confirm the door closed behind us.
+#
+# Applying a subset means not going through db.init_db here, which is otherwise
+# how this suite gets its schema. The final db.init_db call below restores that
+# property and doubles as the idempotency check.
+def apply_through(last_name: str) -> None:
+    with db.connect(S) as conn:
+        for path in sorted(db.MIGRATIONS_DIR.glob("*.sql")):
+            if path.name > last_name:
+                break
+            conn.execute(path.read_text())
+        conn.commit()
+
+
+print("\nMigrations before ownership is mandatory")
+apply_through("004_gmail_accounts.sql")
+check("001-004 apply to an empty database", True)
 
 def mail(mid, thread, subject):
     return EmailMessage(
@@ -425,6 +443,53 @@ with db.connect(S) as conn:
     rows = load_candidates(conn)
     check("candidates load into the worker's shape",
           all(isinstance(r, Candidate) for r in rows))
+
+# -----------------------------------------------------------------------
+# Migration 005: ownership becomes mandatory.
+#
+# Everything above ran against 001-004, and the backfill section left no
+# unowned rows behind — which is exactly the precondition 005 waits for. This
+# is the real upgrade sequence, not a simulation of it.
+# -----------------------------------------------------------------------
+print("\nMigration 005 closes the door")
+applied = db.init_db(S)
+check("every migration applies, and re-applies, without error",
+      any(name.startswith("005") for name in applied), str(applied))
+
+with db.connect(S) as conn:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select table_name, is_nullable
+              from information_schema.columns
+             where table_schema = 'public' and column_name = 'user_id'
+               and table_name in ('emails', 'tasks', 'scan_runs')
+             order by table_name
+            """
+        )
+        nullable = {r["table_name"]: r["is_nullable"] for r in cur.fetchall()}
+    check("user_id is NOT NULL on all three tables",
+          set(nullable.values()) == {"NO"}, str(nullable))
+
+    # The point of the constraint: an unowned row can no longer be written at
+    # all, so a future code path that forgets to pass a user fails loudly here
+    # rather than quietly creating rows nobody can see.
+    try:
+        db.upsert_email(conn, mail("post-005", "t-post", "No owner"), True)
+        conn.commit()
+        check("an unowned insert is rejected", False, "it was accepted")
+    except Exception as exc:
+        conn.rollback()
+        check("an unowned insert is rejected", "not-null" in str(exc).lower()
+              or "null value" in str(exc).lower(), str(exc)[:80])
+
+    # And ownership still works normally on the other side of the migration.
+    owned = db.upsert_email(conn, mail("post-005", "t-post", "Owned"), True, ALICE)
+    conn.commit()
+    check("an owned insert still works", owned is not None)
+    check("...and stays scoped to its owner",
+          db.seen_message_ids(conn, ["post-005"], ALICE) == {"post-005"}
+          and db.seen_message_ids(conn, ["post-005"], BOB) == set())
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

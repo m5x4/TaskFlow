@@ -154,6 +154,25 @@ def doctor() -> None:
         try:
             version = db.check_connection(settings)
             click.secho(f"  connected — {version.split(',')[0]}", fg="green")
+
+            # Migration 005 leaves user_id nullable rather than failing when
+            # rows predate sign-in, so the gap has to be reported somewhere or
+            # it is invisible until someone wonders why the constraint is not
+            # there.
+            with db.connect(settings) as conn:
+                unowned = db.unowned_row_counts(conn)
+                total = sum(unowned.values())
+                if total:
+                    detail = ", ".join(f"{n} {t}" for t, n in unowned.items() if n)
+                    click.secho(
+                        f"  {total} row(s) have no owner ({detail})", fg="yellow"
+                    )
+                    click.echo(
+                        "    These predate sign-in. Claim them with:\n"
+                        "      python -m taskflow backfill-user --email <your address>"
+                    )
+                else:
+                    click.secho("  every row has an owner", fg="green")
         except Exception as exc:  # noqa: BLE001
             ok = False
             click.secho(f"  cannot connect: {exc}", fg="red")
