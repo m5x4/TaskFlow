@@ -143,21 +143,24 @@ Other commands:
 ### Scan now
 
 The board has a **Scan now** button with a live progress bar and a count of
-mail still waiting. It runs the same CLI — the Server Action spawns
-`.venv/bin/python -m taskflow scan` detached, and the scanner reports progress
-by updating its own `scan_runs` row, which the page polls.
+mail still waiting. Pressing it does not start anything directly: it stamps
+`scan_requested_at` on your `gmail_accounts` row, and the worker picks that up
+on its next poll (15s by default). The scanner reports progress by updating its
+own `scan_runs` row, which the page polls.
+
+That indirection is what lets the board and the scanner live on different
+machines. It used to spawn `.venv/bin/python -m taskflow scan` as a subprocess,
+which worked only while the two shared a filesystem and a `token.json`.
 
 Two consequences worth knowing:
 
-- **It only works locally.** `spawn` needs the scanner on the same machine as
-  the web server. Deploying the board disables this one action and nothing
-  else, because everything else the board does is database reads and writes.
-  Set `SCANNER_PATH` if the scanner is not at `../scanner`.
+- **Nothing happens if no worker is running.** The button will report a queued
+  scan that never starts. `python -m taskflow worker` is what serves it.
 - **The button refuses while a scan is in flight.** Two scanners racing can
-  advance the watermark past mail neither processed. launchd already refuses to
-  double-start its own job, but it cannot see a button press. A scan whose
-  heartbeat has been quiet for two minutes is treated as dead so a crash does
-  not disable the button permanently.
+  advance the watermark past mail neither processed. The lock is per user, held
+  through `scan_runs`, and backed by a Postgres advisory lock in the worker. A
+  scan whose heartbeat has been quiet for two minutes is treated as dead so a
+  crash does not disable the button permanently.
 
 The "N emails not scanned yet" figure is `emails_deferred` from the last
 completed run — the part of the Gmail window that `MAX_EMAILS_PER_SCAN` cut
@@ -245,9 +248,17 @@ It is not idempotent — drop and recreate the database between runs.
 
 ## Scheduling
 
-Once `scan` works by hand, register a launchd agent so it runs on its own. The
-plist lives at `~/Library/LaunchAgents/com.taskflow.scan.plist` and runs
-`.venv/bin/python -m taskflow scan` every 30 minutes.
+Once scanning works by hand, register a launchd agent so it runs on its own.
+The plist lives at `~/Library/LaunchAgents/com.taskflow.scan.plist`.
+
+**Run `worker`, not `scan`.** `python -m taskflow worker` is a long-lived
+process that serves every connected account — both the periodic sweep and the
+Scan now button — so launchd should start it once and keep it alive
+(`KeepAlive`) rather than firing `scan` on an interval. Pacing lives inside the
+worker: `SCAN_INTERVAL_SECONDS` decides how often each account comes round.
+
+The single-user arrangement below still works if you have not enabled sign-in:
+a plist that runs `.venv/bin/python -m taskflow scan` every 30 minutes.
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.taskflow.scan.plist
@@ -278,6 +289,11 @@ oldest first.
 launchd will not start a second copy of a job that is still running, which is
 what keeps a scheduled run from colliding with a manual one. Two concurrent
 scans are the one thing that can advance the watermark past unprocessed mail.
+
+That guarantee is launchd's, and it does not survive the worker moving off this
+Mac — so the worker does not rely on it. Every account is scanned under a
+Postgres advisory lock (`pg_try_advisory_lock`) on top of the heartbeat check,
+which is what makes running two workers safe rather than merely unlikely.
 
 Logs go to `~/Library/Logs/taskflow-scan.log`. launchd does not rotate them and
 48 runs a day adds up — truncate it occasionally or add a `newsyslog` entry.

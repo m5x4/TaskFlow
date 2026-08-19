@@ -18,7 +18,7 @@ and recreate the database between runs.
 import os
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -349,6 +349,82 @@ with db.connect(S) as conn:
           db.unowned_row_counts(conn) == {"emails": 0, "tasks": 0, "scan_runs": 0})
     check("bob's own copy survived the purge",
           db.seen_message_ids(conn, ["shared-1"], BOB) == {"shared-1"})
+
+    # -----------------------------------------------------------------------
+    # Worker scheduling.
+    #
+    # Pure logic over rows the suite above already produced, so it runs here
+    # rather than needing its own fixture. What is being checked is the decision
+    # the worker makes before it touches Gmail: who is due, and who is already
+    # being scanned by somebody else.
+    # -----------------------------------------------------------------------
+    print("\nWorker scheduling")
+    from taskflow.worker import Candidate, is_invalid_grant, load_candidates
+
+    def candidate(**kw):
+        base = dict(
+            user_id=ALICE, email="a@example.org", refresh_token_enc="v1:x.y",
+            scan_requested_at=None, gmail_query=None, initial_lookback_days=None,
+            max_emails_per_scan=None, last_started_at=None,
+            last_finished_at=None, last_heartbeat_at=None,
+        )
+        return Candidate(**{**base, **kw})
+
+    now = datetime.now(timezone.utc)
+    long_ago = now - timedelta(hours=3)
+
+    check("a never-scanned account is due",
+          candidate().is_due(interval_seconds=1800))
+    check("a just-scanned account is not due",
+          not candidate(last_started_at=now, last_finished_at=now)
+          .is_due(interval_seconds=1800))
+    check("an account scanned long ago is due",
+          candidate(last_started_at=long_ago, last_finished_at=long_ago)
+          .is_due(interval_seconds=1800))
+
+    # The Scan now button, which has to beat the interval.
+    check("a fresh request makes a just-scanned account due",
+          candidate(last_started_at=now, last_finished_at=now,
+                    scan_requested_at=now + timedelta(seconds=1))
+          .is_due(interval_seconds=1800))
+    check("a request older than the last run is already served",
+          not candidate(last_started_at=now, last_finished_at=now,
+                        scan_requested_at=now - timedelta(minutes=5))
+          .is_due(interval_seconds=1800))
+
+    # A live scan holds the account; a killed one must not hold it forever.
+    check("a beating run is treated as running",
+          candidate(last_started_at=now, last_heartbeat_at=now).is_running)
+    check("...and blocks a request from starting another",
+          not candidate(last_started_at=now, last_heartbeat_at=now,
+                        scan_requested_at=now).is_due(interval_seconds=1800))
+    check("a run with a stale heartbeat is not running",
+          not candidate(last_started_at=long_ago, last_heartbeat_at=long_ago)
+          .is_running)
+    check("...so the account becomes due again",
+          candidate(last_started_at=long_ago, last_heartbeat_at=long_ago)
+          .is_due(interval_seconds=1800))
+
+    check("invalid_grant is recognised",
+          is_invalid_grant(Exception("(invalid_grant: Token has been expired or revoked.)")))
+    check("an unrelated failure is not",
+          not is_invalid_grant(Exception("503 Service Unavailable")))
+
+    # The advisory lock the worker takes so two of them cannot scan one mailbox.
+    print("\nPer-user scan lock")
+    with db.connect(S) as other:
+        from taskflow.worker import _try_lock, _unlock
+        check("the lock can be taken", _try_lock(conn, ALICE))
+        check("a second connection is refused", not _try_lock(other, ALICE))
+        check("a different user is unaffected", _try_lock(other, BOB))
+        _unlock(conn, ALICE)
+        check("released, it can be taken again", _try_lock(other, ALICE))
+        _unlock(other, ALICE)
+        _unlock(other, BOB)
+
+    rows = load_candidates(conn)
+    check("candidates load into the worker's shape",
+          all(isinstance(r, Candidate) for r in rows))
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

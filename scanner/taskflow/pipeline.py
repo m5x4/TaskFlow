@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from typing import Any
 
 from . import db, gmail
 from .config import Settings
@@ -52,6 +54,49 @@ def abort_reason(
     return None
 
 
+@dataclass(frozen=True)
+class ScanUser:
+    """One account to scan on behalf of.
+
+    Assembled by the worker from a gmail_accounts row: the credentials come from
+    that user's stored refresh token rather than token.json, and the three
+    optional fields override the scan window for this user only, leaving None to
+    mean "whatever scanner/.env says".
+
+    Passing None for the whole thing keeps the original single-user path, which
+    is still how `scan` and `--dry-run` work on a laptop.
+    """
+
+    user_id: uuid.UUID
+    email: str
+    credentials: Any
+    gmail_query: str | None = None
+    initial_lookback_days: int | None = None
+    max_emails_per_scan: int | None = None
+
+
+def _effective_settings(settings: Settings, user: ScanUser | None) -> Settings:
+    """Fold a user's overrides into the process-wide settings.
+
+    Settings is frozen and built once from the environment, so a per-user copy
+    is the honest way to express "this user reaches back 30 days and everyone
+    else reaches back 7" — every function downstream keeps taking one Settings
+    and does not need to know a user exists.
+    """
+    if user is None:
+        return settings
+
+    overrides: dict[str, Any] = {}
+    if user.gmail_query:
+        overrides["gmail_query"] = user.gmail_query
+    if user.initial_lookback_days:
+        overrides["initial_lookback_days"] = user.initial_lookback_days
+    if user.max_emails_per_scan:
+        overrides["max_emails_per_scan"] = user.max_emails_per_scan
+
+    return replace(settings, **overrides) if overrides else settings
+
+
 @dataclass
 class ScanSummary:
     emails_seen: int = 0
@@ -76,6 +121,8 @@ class ScanSummary:
 def run_scan(
     settings: Settings,
     *,
+    user: ScanUser | None = None,
+    limiter: RateLimiter | None = None,
     limit: int | None = None,
     dry_run: bool = False,
     on_progress=None,
@@ -86,7 +133,20 @@ def run_scan(
     A dry run still reads Gmail and calls the model — that is the part worth
     previewing — but writes nothing and does not advance the scan watermark,
     so the same emails are picked up again on the next real scan.
+
+    `user` scopes the whole run to one account: whose mailbox is read, whose
+    watermark is consulted and advanced, and who owns the rows written. Without
+    it the scan runs against token.json and writes unowned rows, which is the
+    original single-user behaviour.
+
+    `limiter` lets the worker share one rate limiter across every user in a
+    cycle. The pacing budget belongs to the Gemini API key, not to a scan, and
+    every user's mail goes through the same key — a fresh limiter per user would
+    pace each one correctly and still collectively blow the quota.
     """
+    settings = _effective_settings(settings, user)
+    user_id = user.user_id if user else None
+
     summary = ScanSummary(dry_run=dry_run)
     max_emails = limit or settings.max_emails_per_scan
 
@@ -96,12 +156,14 @@ def run_scan(
     else:
         log.info("Indexed %d files from %s", len(index.entries), index.root)
 
-    service = gmail.build_service(settings)
+    service = gmail.build_service(
+        settings, credentials=user.credentials if user else None
+    )
     client = make_client(settings)
-    limiter = RateLimiter(settings.gemini_requests_per_minute)
+    limiter = limiter or RateLimiter(settings.gemini_requests_per_minute)
 
     with db.connect(settings) as conn:
-        since_epoch = db.last_covered_epoch(conn)
+        since_epoch = db.last_covered_epoch(conn, user_id)
         query = gmail.build_query(settings, since_epoch)
         log.info("Gmail query: %s", query)
 
@@ -112,7 +174,7 @@ def run_scan(
 
         window = gmail.list_message_ids(service, query, max_emails)
         message_ids = window.ids
-        already_seen = db.seen_message_ids(conn, message_ids)
+        already_seen = db.seen_message_ids(conn, message_ids, user_id)
         todo = [m for m in message_ids if m not in already_seen]
         summary.emails_skipped = len(message_ids) - len(todo)
         summary.emails_deferred = window.total - len(message_ids)
@@ -140,7 +202,10 @@ def run_scan(
             None
             if dry_run
             else db.start_scan_run(
-                conn, progress_total=len(todo), backlog_total=window.total
+                conn,
+                user_id=user_id,
+                progress_total=len(todo),
+                backlog_total=window.total,
             )
         )
         consecutive_quota_errors = 0
@@ -169,7 +234,7 @@ def run_scan(
                         summary.preview.append((email.subject, task))
                     continue
 
-                _persist(conn, email, result, summary)
+                _persist(conn, email, result, summary, user_id)
                 conn.commit()
 
             except Exception as exc:  # noqa: BLE001 — one bad email must not end the scan
@@ -196,7 +261,7 @@ def run_scan(
         summary.seconds_paced = limiter.total_waited
 
         if not dry_run and run_id is not None:
-            covered = _covered_through(conn, summary, window, scan_boundary)
+            covered = _covered_through(conn, summary, window, scan_boundary, user_id)
             db.finish_scan_run(
                 conn,
                 run_id,
@@ -217,6 +282,7 @@ def _covered_through(
     summary: ScanSummary,
     window: gmail.MessageWindow,
     scan_boundary: int,
+    user_id: uuid.UUID | None = None,
 ) -> int | None:
     """How far this scan may claim coverage, or None to leave the watermark be.
 
@@ -240,16 +306,16 @@ def _covered_through(
     # Every message in the batch is in `emails` by now — this run committed the
     # new ones, the rest were already there — so the newest arrival time in the
     # batch is exactly where contiguous coverage ends.
-    return db.max_received_epoch(conn, window.ids)
+    return db.max_received_epoch(conn, window.ids, user_id)
 
 
-def _persist(conn, email, result, summary: ScanSummary) -> None:
+def _persist(conn, email, result, summary: ScanSummary, user_id=None) -> None:
     """Write one email and its tasks. Caller commits."""
-    email_id = db.upsert_email(conn, email, result.is_actionable)
+    email_id = db.upsert_email(conn, email, result.is_actionable, user_id)
 
     for task in result.tasks:
         task_id, created = db.upsert_task(
-            conn, email_id, task, fingerprint(task.title, email.thread_id)
+            conn, email_id, task, fingerprint(task.title, email.thread_id), user_id
         )
         if created:
             summary.tasks_created += 1

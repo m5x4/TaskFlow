@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import html
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -110,8 +111,83 @@ def authorize(settings: Settings, force: bool = False) -> Credentials:
     return creds
 
 
-def build_service(settings: Settings, force_auth: bool = False):
-    creds = authorize(settings, force=force_auth)
+def oauth_client(settings: Settings) -> tuple[str, str]:
+    """The OAuth client id and secret, for refreshing a stored token.
+
+    Env first, then the client JSON on disk. A deployed worker has no
+    credentials.json to read — the file is a convenience for local runs, not a
+    requirement — so GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are the path that
+    has to work everywhere.
+
+    Whichever source, it must be the *same* client the web app signs in with:
+    a refresh token can only be redeemed by the client it was issued to.
+    """
+    if settings.google_client_id and settings.google_client_secret:
+        return settings.google_client_id, settings.google_client_secret
+
+    if not settings.gmail_credentials_path.exists():
+        raise ConfigError(
+            "No Google OAuth client configured. Set GOOGLE_CLIENT_ID and "
+            "GOOGLE_CLIENT_SECRET in scanner/.env, or place the client JSON "
+            f"at {settings.gmail_credentials_path}.\n\n"
+            "It must be the same client the Supabase Google provider uses — a "
+            "refresh token is only redeemable by the client it was issued to."
+        )
+
+    try:
+        data = json.loads(settings.gmail_credentials_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(
+            f"Could not read {settings.gmail_credentials_path}: {exc}"
+        ) from exc
+
+    # Google writes the client under "web" or "installed" depending on its type.
+    body = data.get("web") or data.get("installed") or {}
+    client_id = body.get("client_id", "")
+    client_secret = body.get("client_secret", "")
+    if not client_id or not client_secret:
+        raise ConfigError(
+            f"{settings.gmail_credentials_path} has no client_id/client_secret "
+            'under a "web" or "installed" key.'
+        )
+    return client_id, client_secret
+
+
+def credentials_from_refresh_token(
+    settings: Settings, refresh_token: str
+) -> Credentials:
+    """Build usable credentials from a stored refresh token.
+
+    This is the multi-user counterpart to `authorize`: the token came from the
+    browser sign-in rather than a local consent flow, and there is no file to
+    cache the result in. The access token is left unset deliberately — the
+    library mints one on first use and keeps it in memory for the life of the
+    scan, which is all it is needed for.
+    """
+    client_id, client_secret = oauth_client(settings)
+    return Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=GMAIL_SCOPES,
+    )
+
+
+def build_service(
+    settings: Settings,
+    force_auth: bool = False,
+    *,
+    credentials: Credentials | None = None,
+):
+    """A Gmail client.
+
+    `credentials` is how the worker supplies a user's own grant. Without it this
+    falls back to the local token.json flow, which is still how `doctor`, `auth`,
+    and single-user scans work.
+    """
+    creds = credentials or authorize(settings, force=force_auth)
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
 
