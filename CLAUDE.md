@@ -3,7 +3,8 @@
 Reads Gmail, extracts website maintenance tasks with Gemini, stores them in
 Supabase, shows them on a Next.js board sorted by urgency × impact.
 
-Single user (iancherng@gmail.com). Local only. Built August 2026.
+Multi-user: each person signs in with Google and grants read-only access to
+their own inbox. Built August 2026.
 
 ## Layout
 
@@ -23,13 +24,17 @@ Working end-to-end. Real emails have been scanned into real tasks.
 | Rate limiting | Paced + retrying. Live suite: 3 back-to-back calls, 0 rejections |
 | Web board + detail | Working; verified against real data |
 | CLI | `doctor`, `auth`, `init-db`, `scan`, `list`, `show`, `done`, `map` |
-| Scheduled scan | launchd agent every 30 min, installed 11 Aug 2026 |
-| Scan now button | Working — spawns the CLI, live progress bar, backlog count |
+| Scheduled scan | launchd — run `worker`, not `scan`, once sign-in is live |
+| Scan now button | Working — queues a request the worker picks up |
+| Sign-in | Google via Supabase Auth. **Needs the provider enabled in the dashboard** |
 | Drag and drop | Working — drag a card between columns, or Shift+←/→ |
 | Git + CI | Repo initialised 14 Aug 2026, one commit. CI written, never run |
 
 **Not done:** `TARGET_REPO_PATH` unset so file suggestions are off, no
-deployment, no auth gate, frontend never tested below 1280px, no git remote.
+deployment, frontend never tested below 1280px, no git remote. Sign-in is
+built but unverified end to end — the Google provider is not yet enabled in
+the Supabase dashboard, so no account has completed consent and no token has
+ever been stored or decrypted in anger.
 
 ## CI (added 14 Aug 2026)
 
@@ -54,12 +59,12 @@ container, and the web typecheck plus build. **Never actually run on GitHub**
 - `next lint` is not run — there is no ESLint config in `web/`. `tsc --noEmit`
   is the typecheck.
 
-## Scan now (added 11 Aug 2026)
+## Scan now (added 11 Aug 2026, rewritten for multi-user)
 
-`startScan` in `web/app/actions.ts` spawns `.venv/bin/python -m taskflow scan`
-detached. **This is the one piece that is local-only** — `spawn` needs the
-scanner on the same machine, so deploying the board breaks this action and
-nothing else.
+`startScan` in `web/app/actions.ts` stamps `scan_requested_at` on the user's
+`gmail_accounts` row; `taskflow worker` picks it up on its next poll. It used
+to spawn the CLI directly, which needed the scanner on the same machine — that
+was the last thing tying the board to one host and one mailbox.
 
 Everything else travels through `scan_runs` (migration 003): the scanner writes
 `progress_current` / `progress_total` / `progress_subject` / `heartbeat_at`
@@ -76,7 +81,9 @@ moving off this machine — only the spawn call would need replacing.
   heartbeat older than 2 minutes as dead.
 - **The lock matters now that launchd exists.** launchd will not double-start
   its own job but cannot see a button press. Two scanners racing is the
-  watermark bug.
+  watermark bug. The lock is per user, and the worker adds a Postgres advisory
+  lock on top — launchd's guarantee does not survive the worker moving off this
+  Mac.
 - **`emails_deferred` is the "not scanned yet" figure** — window total minus
   the capped slice, measured at scan time. The board cannot compute it live;
   only the scanner can ask Gmail. `fetchLastMeasuredScan` deliberately reads
@@ -84,8 +91,8 @@ moving off this machine — only the spawn call would need replacing.
   early reports a stale-but-true number instead of a confident zero.
 
 Tests: `test_extract.py` 77 offline (`--live` adds up to 10 more, the exact
-count depending on what the model returns); `test_db.py` 31;
-`web/test_types.mts` 28 via `npm test`.
+count depending on what the model returns); `test_crypto.py` 22; `test_db.py`
+98; `web/test_types.mts` 28 and `web/test_crypto.mts` 21, both via `npm test`.
 
 ## Drag and drop (added 11 Aug 2026)
 
@@ -194,10 +201,30 @@ so listing is not proof — `doctor` makes a real call for that reason.
   Client Component imports it.
 - **RLS on, no policies.** Anon/publishable keys read nothing; only the secret
   key (server-side) and the scanner's direct Postgres connection can.
-- **`user_id` exists but is always NULL** (migration 002), with both unique
-  constraints scoped `UNIQUE NULLS NOT DISTINCT (user_id, ...)`. Prep for
-  multi-user. The NULLS NOT DISTINCT is load-bearing — without it dedupe stops
-  working entirely while user_id is NULL.
+- **Every owned row carries `user_id`**, and both unique constraints are
+  scoped `UNIQUE NULLS NOT DISTINCT (user_id, ...)` (migration 002). The NULLS
+  NOT DISTINCT is still load-bearing for any database that has not finished the
+  005 upgrade: without it dedupe stops working entirely while user_id is NULL.
+  Scoping clauses in `db.py` are written `user_id is not distinct from %s` so
+  passing None means "the unowned rows" rather than matching nothing.
+- **The web app scopes by hand, not by RLS.** `lib/queries.ts` and
+  `app/actions.ts` filter on `user_id` explicitly because both the secret key
+  and the scanner's direct connection bypass RLS. The policies in 005 are a
+  second line for the day a publishable key reaches these tables — they are not
+  what separates users today. Do not remove a `.eq("user_id", …)` on the
+  grounds that RLS covers it.
+- **`applyUpdate` reads its result back.** PostgREST does not treat an update
+  matching zero rows as an error, so without the `.select()` "not your task"
+  and "that worked" are the same answer.
+- **Refresh tokens are encrypted app-side**, AES-256-GCM under
+  `GMAIL_TOKEN_ENC_KEY`, written by TypeScript and read by Python. The two
+  implementations are pinned to each other by cross-language fixtures in
+  `test_crypto.py` / `test_crypto.mts` — if you change the wire format, both
+  fixtures have to be regenerated by the opposite side, which is the point.
+- **`provider_refresh_token` exists exactly once**, on the session Supabase
+  mints in `/auth/callback`. It is not on any later session and Supabase does
+  not store it. Miss it there and the only recovery is another consent round
+  trip, which is why sign-in always sends `prompt=consent`.
 
 ## Email is untrusted input
 
@@ -217,10 +244,12 @@ Do not weaken any of these.
 
 ```bash
 cd scanner
-.venv/bin/python -m taskflow doctor          # checks config, DB, Gemini, Gmail
+.venv/bin/python -m taskflow doctor          # config, DB, Gemini, Gmail, ownership
 .venv/bin/python -m taskflow scan --dry-run  # reads mail, writes nothing
+.venv/bin/python -m taskflow worker --once   # one multi-user cycle
 .venv/bin/python -m taskflow list
-.venv/bin/python test_extract.py             # offline, 30 tests
+.venv/bin/python test_extract.py             # offline
+.venv/bin/python test_crypto.py              # offline
 ```
 
 ```bash
@@ -238,6 +267,14 @@ rows and expects an empty schema — never point it at Supabase.
   pooler (6543) which breaks psycopg3's prepared statements.
 - Password special characters (`@ : / ? #`) must be percent-encoded in
   `DATABASE_URL`.
+- **`GMAIL_TOKEN_ENC_KEY` must match between `scanner/.env` and
+  `web/.env.local`.** The board encrypts stored refresh tokens with it and the
+  worker decrypts them. A mismatch shows up as every account being flagged for
+  re-consent, which looks like a Google problem and is not.
+- **Sign-in fails with `Unsupported provider: provider is not enabled`** until
+  Google is switched on in Supabase > Authentication > Providers. The app
+  cannot catch this — `signInWithOAuth` only builds a URL, and the rejection
+  comes from Supabase after the redirect.
 - **The Gmail refresh token expires every 7 days** while the OAuth consent
   screen is in **Testing** publishing status. Scans then fail with
   `invalid_grant: Token has been expired or revoked` — policy for unverified

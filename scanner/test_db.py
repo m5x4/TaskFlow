@@ -4,7 +4,7 @@ WRITES TEST ROWS. Never point this at the database you actually use — run it
 against a scratch database instead:
 
     docker run -d --name tf-pg -e POSTGRES_PASSWORD=postgres \\
-        -e POSTGRES_DB=taskflow_test -p 55432:5432 postgres:16
+        -e POSTGRES_DB=taskflow_test -p 55432:5432 postgres:17
 
     TASKFLOW_TEST_DB=1 \\
     DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/taskflow_test \\
