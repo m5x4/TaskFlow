@@ -59,6 +59,15 @@ def _configure_logging(verbose: bool) -> None:
     logging.getLogger("google_genai").setLevel(logging.WARNING)
 
 
+def _flagged_accounts(conn) -> list[str]:
+    """Addresses whose stored grant Google has stopped honouring."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "select email from gmail_accounts where needs_reconsent order by email"
+        )
+        return [r["email"] for r in cur.fetchall()]
+
+
 def _fail(message: str) -> None:
     click.secho(f"error: {message}", fg="red", err=True)
     sys.exit(1)
@@ -239,14 +248,52 @@ def doctor() -> None:
                     if alt:
                         click.secho(f"  try GEMINI_MODEL={alt}", fg="yellow")
 
+    # Connected accounts first: once sign-in is live these are the grants that
+    # actually matter, and token.json is a leftover from single-user days whose
+    # expiry says nothing about whether the worker can read anyone's mail.
+    if settings.database_url:
+        try:
+            with db.connect(settings) as conn:
+                accounts = db.list_scan_candidates(conn)
+                flagged = _flagged_accounts(conn)
+        except Exception:  # noqa: BLE001 — the database section already reported
+            accounts, flagged = [], []
+
+        if accounts or flagged:
+            click.echo("\nConnected accounts")
+            for row in accounts:
+                try:
+                    token = decrypt_token(
+                        row["refresh_token_enc"], settings.gmail_token_enc_key
+                    )
+                    creds = gmail.credentials_from_refresh_token(settings, token)
+                    address = gmail.account_email(
+                        gmail.build_service(settings, credentials=creds)
+                    )
+                    click.secho(f"  {address} — read-only access works", fg="green")
+                except ConfigError as exc:
+                    ok = False
+                    click.secho(f"  {row['email']}: {exc}", fg="red")
+                except Exception as exc:  # noqa: BLE001
+                    ok = False
+                    click.secho(f"  {row['email']}: {exc}", fg="red")
+            for address in flagged:
+                ok = False
+                click.secho(
+                    f"  {address} — needs to reconnect Gmail on the board", fg="red"
+                )
+
     if settings.gmail_token_path.exists():
-        click.echo("\nGmail")
+        click.echo("\nLocal token.json (single-user scans only)")
         try:
             service = gmail.build_service(settings)
             click.secho(f"  authorized as {gmail.account_email(service)} (read-only)", fg="green")
         except Exception as exc:  # noqa: BLE001
-            ok = False
-            click.secho(f"  cannot reach Gmail: {exc}", fg="red")
+            # Not a failure of the deployment: the worker never reads this file.
+            # Only `scan` without --user does, so a stale token here is worth
+            # reporting but must not make an otherwise healthy install look ill.
+            click.secho(f"  expired or revoked — run `auth --force` if you", fg="yellow")
+            click.secho(f"  still use single-user scans ({exc})", fg="yellow")
 
     if settings.target_repo_path:
         index = build_index(settings.target_repo_path, settings.max_index_files)
