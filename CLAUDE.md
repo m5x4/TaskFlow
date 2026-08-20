@@ -26,12 +26,13 @@ Working end-to-end. Real emails have been scanned into real tasks.
 | CLI | `doctor`, `auth`, `init-db`, `scan`, `list`, `show`, `done`, `map` |
 | Scheduled scan | launchd — run `worker`, not `scan`, once sign-in is live |
 | Scan now button | Working — queues a request the worker picks up |
-| Sign-in | Google via Supabase Auth. **Needs the provider enabled in the dashboard** |
+| Sign-in | Google via Supabase Auth — working, verified end to end |
+| Worker | `com.taskflow.worker` launchd agent, KeepAlive. Also builds as a container |
 | Drag and drop | Working — drag a card between columns, or Shift+←/→ |
 | Git + CI | Repo initialised 14 Aug 2026, one commit. CI written, never run |
 
-**Not done:** `TARGET_REPO_PATH` unset so file suggestions are off, no
-deployment, frontend never tested below 1280px, no git remote. Sign-in is
+**Not done:** `TARGET_REPO_PATH` unset so file suggestions are off, not
+deployed anywhere yet, frontend never tested below 1280px, no git remote. Sign-in is
 built but unverified end to end — the Google provider is not yet enabled in
 the Supabase dashboard, so no account has completed consent and no token has
 ever been stored or decrypted in anger.
@@ -79,6 +80,14 @@ moving off this machine — only the spawn call would need replacing.
   cannot distinguish a running scan from a killed one, and a crashed run would
   latch the button off forever. `isScanActive` in `web/lib/types.ts` treats a
   heartbeat older than 2 minutes as dead.
+- **The board and the worker never talk directly.** Everything between them
+  goes through Postgres, so the worker needs no inbound network and can be
+  deployed separately (`scanner/Dockerfile`). Do not add an HTTP call between
+  them to make Scan now feel faster — the poll interval is the tradeoff being
+  made, and the indirection is what makes the board deployable at all.
+- **A deployed worker has no `credentials.json`.** `gmail.oauth_client` reads
+  `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` first and only falls back to the
+  file, so those env vars are required anywhere the repo is not checked out.
 - **The lock matters now that launchd exists.** launchd will not double-start
   its own job but cannot see a button press. Two scanners racing is the
   watermark bug. The lock is per user, and the worker adds a Postgres advisory

@@ -406,6 +406,48 @@ including the table sign-in needs. `doctor` reports the gap until it is closed.
 The worker needs a database, a Gemini key, and the OAuth client — no inbox, no
 browser, no `token.json`. It can run anywhere, which is the point.
 
+### Deploying
+
+The board and the worker never talk to each other. Everything between them goes
+through Postgres: the Scan now button writes `scan_requested_at`, the worker
+polls for it, and progress comes back through `scan_runs`. So they can be
+deployed independently, and the worker needs **no inbound network, no public
+URL, and no open port** — only outbound access to Supabase, Gmail and Gemini.
+
+**The board** runs anywhere Next.js runs. It reads no files and starts no
+processes, so a standard Vercel/Netlify/container deploy works. Environment:
+
+| Variable | Why |
+|---|---|
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | reading and writing tasks |
+| `SUPABASE_PUBLISHABLE_KEY` | sign-in sessions |
+| `GMAIL_TOKEN_ENC_KEY` | encrypting refresh tokens at the callback |
+
+Then add `https://your-domain/auth/callback` to Supabase > Authentication > URL
+Configuration, and set the Site URL to your domain.
+
+**The worker** needs somewhere always on. A laptop under launchd is fine to
+start with, but scans only happen while it is awake — a deployed board whose
+worker is asleep will queue a scan that nobody serves. For anything real, run
+the container:
+
+```bash
+docker build -t taskflow-worker -f scanner/Dockerfile .
+docker run -d --restart unless-stopped --env-file scanner/.env taskflow-worker
+```
+
+It carries no `credentials.json` and no `token.json`, which is the point: every
+account's Gmail grant is read from the database and decrypted with
+`GMAIL_TOKEN_ENC_KEY`, and the OAuth client comes from `GOOGLE_CLIENT_ID` and
+`GOOGLE_CLIENT_SECRET`. Set those two — without them the worker falls back to
+looking for a client JSON on disk, which a container does not have.
+
+`GMAIL_TOKEN_ENC_KEY` must be **the same value** in both deployments. The board
+encrypts with it and the worker decrypts; a mismatch shows up as every account
+being flagged to reconnect, which looks like a Google problem and is not.
+`taskflow doctor` checks this by actually decrypting each stored grant and
+calling Gmail with it.
+
 ### Costs and quotas
 
 Every user's mail is extracted through **your** Gemini key. Three things keep

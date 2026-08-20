@@ -18,8 +18,8 @@ import { isScanActive, type ScanRun } from "@/lib/types";
 const POLL_MS = 2000;
 
 /**
- * Faster while waiting for a just-spawned scan to appear, so the handover from
- * the optimistic state to the real row is not visibly laggy.
+ * Faster while waiting for a queued scan to appear, so the handover from the
+ * optimistic state to the real row is not visibly laggy.
  */
 const STARTING_POLL_MS = 750;
 
@@ -76,10 +76,11 @@ export function ScanPanel({
   const wasBusy = useRef(active);
 
   /*
-   * Handover from the spawned process to its database row.
+   * Handover from the queued request to its database row.
    *
-   * A scan is not visible the instant it starts: Python boots, refreshes the
-   * Gmail token and lists the window before inserting into scan_runs. Polling
+   * A scan is not visible the instant it is asked for: the worker has to poll,
+   * refresh the Gmail token and list the window before inserting into
+   * scan_runs — and it may be on another machine entirely. Polling
    * during that gap returns the *previous* run, so trusting it would report
    * "idle" for a scan that is very much alive.
    *
