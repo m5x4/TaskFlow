@@ -376,15 +376,15 @@ def test_rate_limiting() -> None:
     clean = ScanSummary()
     check(
         "complete window advances to the scan boundary",
-        _covered_through(conn, clean, full, boundary) == boundary,
+        _covered_through(conn, clean, full, boundary) == boundary - 1,
     )
     check(
-        "capped window stops at the newest message processed",
-        _covered_through(conn, clean, capped, boundary) == newest_processed,
+        "capped window leaves the checkpoint alone",
+        _covered_through(conn, clean, capped, boundary) is None,
     )
     check(
-        "capped watermark stays below the scan boundary",
-        _covered_through(conn, clean, capped, boundary) < boundary,
+        "historical scan leaves the normal checkpoint alone",
+        _covered_through(conn, clean, full, boundary, historical=True) is None,
     )
 
     broken = ScanSummary(errors=["m1: boom"])

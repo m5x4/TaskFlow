@@ -42,6 +42,14 @@ jobs:
         working-directory: scanner
         run: python test_crypto.py
 
+      - name: Run worker permission checks
+        working-directory: scanner
+        run: python test_worker.py
+
+      - name: Run sender whitelist checks
+        working-directory: scanner
+        run: python test_whitelist.py
+
   database:
     name: Database integration tests
     runs-on: ubuntu-latest

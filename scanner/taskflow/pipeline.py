@@ -9,11 +9,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import db, gmail
-from .config import Settings
+from .config import ConfigError, Settings
 from .extract import extract_tasks, is_daily_quota_error, is_quota_error, make_client
 from .models import ExtractedTask, fingerprint, priority_bucket
 from .ratelimit import RateLimiter
 from .repo_index import RepoIndex, build_index
+from .whitelist import build_whitelist_query, sender_allowed
 
 log = logging.getLogger(__name__)
 
@@ -63,8 +64,7 @@ class ScanUser:
     optional fields override the scan window for this user only, leaving None to
     mean "whatever scanner/.env says".
 
-    Passing None for the whole thing keeps the original single-user path, which
-    is still how `scan` and `--dry-run` work on a laptop.
+    Every scan uses the owner's saved sender whitelist.
     """
 
     user_id: uuid.UUID
@@ -134,10 +134,9 @@ def run_scan(
     previewing — but writes nothing and does not advance the scan watermark,
     so the same emails are picked up again on the next real scan.
 
-    `user` scopes the whole run to one account: whose mailbox is read, whose
-    watermark is consulted and advanced, and who owns the rows written. Without
-    it the scan runs against token.json and writes unowned rows, which is the
-    original single-user behaviour.
+    `user` is required: it identifies the whitelist, mailbox, checkpoint and
+    owner of all rows written. A pending historical request uses a separate
+    fixed three-day window and never advances the normal checkpoint.
 
     `limiter` lets the worker share one rate limiter across every user in a
     cycle. The pacing budget belongs to the Gemini API key, not to a scan, and
@@ -148,7 +147,11 @@ def run_scan(
     user_id = user.user_id if user else None
 
     summary = ScanSummary(dry_run=dry_run)
-    max_emails = limit or settings.max_emails_per_scan
+    max_emails = min(limit, settings.max_emails_per_scan) if limit is not None else settings.max_emails_per_scan
+    if user is None:
+        raise ConfigError("Scanning requires an approved sender list. Use scan --user <your email> and manage senders on the board.")
+    if max_emails <= 0:
+        raise ConfigError("The scan limit must be greater than zero.")
 
     index = build_index(settings.target_repo_path, settings.max_index_files)
     if index.is_empty:
@@ -156,35 +159,64 @@ def run_scan(
     else:
         log.info("Indexed %d files from %s", len(index.entries), index.root)
 
-    service = gmail.build_service(
-        settings, credentials=user.credentials if user else None
-    )
-    client = make_client(settings)
     limiter = limiter or RateLimiter(settings.gemini_requests_per_minute)
 
     with db.connect(settings) as conn:
-        since_epoch = db.last_covered_epoch(conn, user_id)
-        query = gmail.build_query(settings, since_epoch)
-        log.info("Gmail query: %s", query)
+        senders = db.approved_senders(conn, user_id)
+        if not senders:
+            raise ConfigError("Add a sender to start scanning. Manage approved senders on the board.")
+        saved_epoch, checkpoint_version, checkpoint_override = db.scan_checkpoint(conn, user_id)
+        historical = not checkpoint_override and any(s.backfill_before is not None for s in senders)
+        if historical:
+            senders = [s for s in senders if s.backfill_before is not None]
+        since_epoch = saved_epoch if saved_epoch is not None else db.last_covered_epoch(conn, user_id)
+        conn.commit()
+        run_id = None if dry_run else db.start_scan_run(
+            conn, user_id=user_id, scan_kind="backfill" if historical else "normal",
+        )
 
         # Capture the boundary before fetching. Anything that arrives mid-scan
         # falls after this mark and is picked up next time rather than being
         # skipped by a watermark set from the newest message we happened to see.
         scan_boundary = int(datetime.now(timezone.utc).timestamp())
-
-        window = gmail.list_message_ids(service, query, max_emails)
-        message_ids = window.ids
-        already_seen = db.seen_message_ids(conn, message_ids, user_id)
-        todo = [m for m in message_ids if m not in already_seen]
-        summary.emails_skipped = len(message_ids) - len(todo)
-        summary.emails_deferred = window.total - len(message_ids)
+        query = build_whitelist_query(senders, since_epoch, scan_boundary, historical,
+                                      settings.gmail_query, checkpoint_override)
+        log.info("Scanning %d approved sender(s)%s", len(senders), " (past 3 days)" if historical else "")
+        try:
+            service = gmail.build_service(settings, credentials=user.credentials)
+            client = make_client(settings)
+            # Dedupe before capping so fixed historical windows drain across runs.
+            listed = gmail.list_message_ids(service, query, None)
+            message_ids = listed.ids
+            already_seen = db.seen_message_ids(conn, message_ids, user_id)
+            conn.commit()
+            unseen = [m for m in message_ids if m not in already_seen]
+            matching = []
+            for position, message_id in enumerate(unseen):
+                if run_id is not None and position % 10 == 0:
+                    db.update_scan_progress(conn, run_id, current=0, subject="Checking approved senders")
+                header, received_epoch = gmail.fetch_sender_metadata(service, message_id)
+                if sender_allowed(header, received_epoch, senders, since_epoch, scan_boundary,
+                                  historical, checkpoint_override):
+                    matching.append(message_id)
+        except Exception as exc:
+            conn.rollback()
+            if run_id is not None:
+                db.finish_scan_run(conn, run_id, emails_seen=0, emails_skipped=0,
+                                   tasks_created=0, tasks_updated=0,
+                                   covered_through_epoch=None, error=f"{type(exc).__name__}: {exc}"[:2000])
+            raise
+        todo = matching[:max_emails]
+        window = gmail.MessageWindow(ids=todo, total=len(matching))
+        summary.emails_skipped = len(already_seen) + len(unseen) - len(matching)
+        summary.emails_deferred = len(matching) - len(todo)
 
         if window.truncated:
             log.info(
                 "Window holds %d message(s); processing the oldest %d and "
                 "leaving %d for the next scan.",
                 window.total,
-                len(message_ids),
+                len(todo),
                 summary.emails_deferred,
             )
 
@@ -198,21 +230,18 @@ def run_scan(
                 limiter.estimate_seconds(len(todo)),
             )
 
-        run_id = (
-            None
-            if dry_run
-            else db.start_scan_run(
-                conn,
-                user_id=user_id,
-                progress_total=len(todo),
-                backlog_total=window.total,
-            )
-        )
+        if run_id is not None:
+            db.set_scan_workload(conn, run_id, len(todo), window.total)
         consecutive_quota_errors = 0
 
         for position, message_id in enumerate(todo, start=1):
+            saved_totals = (summary.emails_seen, summary.emails_actionable,
+                            summary.tasks_created, summary.tasks_updated)
             try:
                 email = gmail.fetch_message(service, message_id, settings.max_body_chars)
+                if not sender_allowed(email.sender, email.received_at.timestamp(), senders,
+                                      since_epoch, scan_boundary, historical, checkpoint_override):
+                    raise ValueError("Sender or arrival time changed after whitelist check")
                 if on_progress:
                     on_progress(position, len(todo), email.subject or "(no subject)")
 
@@ -235,10 +264,17 @@ def run_scan(
                     continue
 
                 _persist(conn, email, result, summary, user_id)
+                if run_id is not None:
+                    db.update_scan_totals(
+                        conn, run_id, emails_seen=summary.emails_seen,
+                        tasks_created=summary.tasks_created, tasks_updated=summary.tasks_updated,
+                    )
                 conn.commit()
 
             except Exception as exc:  # noqa: BLE001 — one bad email must not end the scan
                 conn.rollback()
+                (summary.emails_seen, summary.emails_actionable,
+                 summary.tasks_created, summary.tasks_updated) = saved_totals
                 message = f"{message_id}: {type(exc).__name__}: {exc}"
                 summary.errors.append(message)
                 log.warning("Skipping message %s", message)
@@ -261,7 +297,9 @@ def run_scan(
         summary.seconds_paced = limiter.total_waited
 
         if not dry_run and run_id is not None:
-            covered = _covered_through(conn, summary, window, scan_boundary, user_id)
+            # Backfills never write the normal checkpoint. Capped normal runs
+            # dedupe and drain their window before claiming complete coverage.
+            covered = _covered_through(conn, summary, window, scan_boundary, user_id, historical=historical)
             db.finish_scan_run(
                 conn,
                 run_id,
@@ -272,7 +310,10 @@ def run_scan(
                 covered_through_epoch=covered,
                 emails_deferred=summary.emails_deferred,
                 error="; ".join(summary.errors[:5]) if summary.errors else None,
+                checkpoint_version=checkpoint_version,
             )
+            if historical and summary.ok and not window.truncated:
+                db.complete_sender_backfills(conn, user_id, senders)
 
     return summary
 
@@ -283,30 +324,18 @@ def _covered_through(
     window: gmail.MessageWindow,
     scan_boundary: int,
     user_id: uuid.UUID | None = None,
+    *, historical: bool = False,
 ) -> int | None:
-    """How far this scan may claim coverage, or None to leave the watermark be.
+    """Claim coverage only after a complete, successful normal window.
 
-    Three cases, and the middle one is the whole reason this is a function:
-
-    - Something failed. Claim nothing. The window reopens next run, and
-      `seen_message_ids` narrows the retry to just the messages that failed.
-    - The cap left part of the window unread. Coverage stops at the newest
-      message actually processed, so the remainder stays above the watermark
-      and the next scan picks it up. Wall-clock time here would claim mail that
-      was never read — the way a stale watermark strands a backlog for good.
-    - The whole window was processed. Wall-clock time, captured before the
-      fetch, so mail that landed mid-scan stays above the mark.
+    Capped windows drain by excluding seen IDs before the next batch's cap.
+    Leaving the checkpoint alone also avoids dropping messages sharing a
+    timestamp. A one-second overlap on complete windows handles Gmail's epoch
+    precision; historical windows never affect the normal checkpoint.
     """
-    if not summary.ok:
+    if historical or not summary.ok or window.truncated:
         return None
-
-    if not window.truncated:
-        return scan_boundary
-
-    # Every message in the batch is in `emails` by now — this run committed the
-    # new ones, the rest were already there — so the newest arrival time in the
-    # batch is exactly where contiguous coverage ends.
-    return db.max_received_epoch(conn, window.ids, user_id)
+    return scan_boundary - 1
 
 
 def _persist(conn, email, result, summary: ScanSummary, user_id=None) -> None:

@@ -1,8 +1,8 @@
 "use client";
 
-import { startTransition, useOptimistic, useState } from "react";
+import { startTransition, useCallback, useOptimistic, useState } from "react";
 
-import { moveTaskToBucket } from "@/app/actions";
+import { deleteBoardTask, moveTaskToBucket, undoBoardTaskDeletion, updateStatus } from "@/app/actions";
 import {
   BUCKETS,
   priorityForBucket,
@@ -11,6 +11,7 @@ import {
 } from "@/lib/types";
 
 import { PriorityColumn } from "./PriorityColumn";
+import { UndoToast, type DeletedTask } from "./UndoToast";
 
 /*
  * The board, and the drag gesture that re-prioritises a task.
@@ -33,13 +34,22 @@ import { PriorityColumn } from "./PriorityColumn";
  * card and the detail page keeps its priority selects.
  */
 
-type Move = { id: string; bucket: Bucket };
+type Change = { kind: "move"; id: string; bucket: Bucket }
+  | { kind: "delete"; id: string }
+  | { kind: "done"; id: string };
 
-export function Board({ tasks, now }: { tasks: Task[]; now: number }) {
+export function Board({ tasks, now, showAll = false }: { tasks: Task[]; now: number; showAll?: boolean }) {
   const [optimisticTasks, applyMove] = useOptimistic(
     tasks,
-    (state: Task[], move: Move) =>
-      state.map((task) =>
+    (state: Task[], move: Change) => {
+      if (move.kind === "delete" || (move.kind === "done" && !showAll)) {
+        return state.filter((task) => task.id !== move.id);
+      }
+      if (move.kind === "done") {
+        return state.map((task): Task => task.id === move.id
+          ? { ...task, status: "done", manually_edited: true } : task);
+      }
+      return state.map((task) =>
         task.id === move.id
           ? {
               ...task,
@@ -50,13 +60,19 @@ export function Board({ tasks, now }: { tasks: Task[]; now: number }) {
               manually_edited: true,
             }
           : task,
-      ),
+      );
+    },
   );
 
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [overBucket, setOverBucket] = useState<Bucket | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
+  const [deletedTasks, setDeletedTasks] = useState<DeletedTask[]>([]);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const dismissDeletedTask = useCallback((id: string, deletedAt: string) => {
+    setDeletedTasks((items) => items.filter((item) => item.id !== id || item.deletedAt !== deletedAt));
+  }, []);
 
   const byBucket = new Map<Bucket, Task[]>(BUCKETS.map((b) => [b.key, []]));
   for (const task of optimisticTasks) {
@@ -75,11 +91,63 @@ export function Board({ tasks, now }: { tasks: Task[]; now: number }) {
     startTransition(async () => {
       // Inside the transition and before the await: this is what React holds
       // on to until the revalidated page replaces it.
-      applyMove({ id, bucket });
+      applyMove({ kind: "move", id, bucket });
       const result = await moveTaskToBucket(id, bucket);
       if (!result.moved) {
         setError(result.reason);
         setAnnouncement(`Could not move ${task.title}`);
+      }
+    });
+  }
+
+  function remove(id: string) {
+    const task = optimisticTasks.find((item) => item.id === id);
+    if (!task) return;
+    setError(null);
+    startTransition(async () => {
+      applyMove({ kind: "delete", id });
+      try {
+        const result = await deleteBoardTask(id);
+        if (!result.deleted) { setError(result.reason); return; }
+        setDeletedTasks((items) => [...items, { id, title: task.title, deletedAt: result.deletedAt }]);
+      } catch {
+        setError("Could not delete task. Please try again.");
+      }
+    });
+  }
+
+  function complete(id: string) {
+    const task = optimisticTasks.find((item) => item.id === id);
+    if (!task || (task.status !== "open" && task.status !== "in_progress")) return;
+    setError(null);
+    startTransition(async () => {
+      applyMove({ kind: "done", id });
+      try {
+        const data = new FormData();
+        data.set("id", id);
+        data.set("status", "done");
+        await updateStatus(data);
+        setAnnouncement(`${task.title} marked as done`);
+      } catch {
+        setError("Could not mark task as done. Please try again.");
+        setAnnouncement(`Could not complete ${task.title}`);
+      }
+    });
+  }
+
+  function undo(deleted: DeletedTask) {
+    setError(null);
+    setRestoringId(deleted.id);
+    startTransition(async () => {
+      try {
+        const result = await undoBoardTaskDeletion(deleted.id, deleted.deletedAt);
+        if (!result.restored) { setError(result.reason); return; }
+        setDeletedTasks((items) => items.filter((item) => item !== deleted));
+        setAnnouncement(`${deleted.title} restored`);
+      } catch {
+        setError("Could not restore task. Please try again.");
+      } finally {
+        setRestoringId(null);
       }
     });
   }
@@ -110,8 +178,19 @@ export function Board({ tasks, now }: { tasks: Task[]; now: number }) {
 
       {error && (
         <p className="mb-3 text-xs text-[#b91c1c] dark:text-[#f87171]">
-          Could not move that task: {error}
+          Could not update task: {error}
         </p>
+      )}
+
+      {deletedTasks.length > 0 && (
+        <div aria-label="Task deletion notifications"
+          className="pointer-events-none fixed bottom-4 left-4 z-50 flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-sm flex-col gap-2 overflow-y-auto">
+          {deletedTasks.map((deleted) => (
+            <UndoToast key={`${deleted.id}:${deleted.deletedAt}`} task={deleted}
+              pending={restoringId !== null} restoring={restoringId === deleted.id}
+              onUndo={undo} onDismiss={dismissDeletedTask} />
+          ))}
+        </div>
       )}
 
       <div
@@ -144,6 +223,8 @@ export function Board({ tasks, now }: { tasks: Task[]; now: number }) {
             }
             onDrop={onDrop}
             onNudge={onNudge}
+            onDelete={remove}
+            onDone={complete}
           />
         ))}
       </div>

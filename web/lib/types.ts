@@ -109,6 +109,7 @@ export type Task = {
 };
 
 export type ScanRun = {
+  scan_kind?: "normal" | "backfill";
   id: string;
   /** Whose scan. Null only for runs predating sign-in. */
   user_id: string | null;

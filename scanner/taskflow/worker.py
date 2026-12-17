@@ -61,6 +61,7 @@ class Candidate:
     last_started_at: datetime | None
     last_finished_at: datetime | None
     last_heartbeat_at: datetime | None
+    has_senders: bool = True
 
     @property
     def is_running(self) -> bool:
@@ -76,6 +77,8 @@ class Candidate:
         return _age_seconds(beat) < STALE_RUN_SECONDS
 
     def is_due(self, *, interval_seconds: int) -> bool:
+        if not self.has_senders:
+            return False
         if self.is_running:
             return False
         if self.last_started_at is None:
@@ -106,6 +109,7 @@ def load_candidates(conn) -> list[Candidate]:
             last_started_at=row["last_started_at"],
             last_finished_at=row["last_finished_at"],
             last_heartbeat_at=row["last_heartbeat_at"],
+            has_senders=row["has_senders"],
         )
         for row in db.list_scan_candidates(conn)
     ]
@@ -120,6 +124,14 @@ def is_invalid_grant(exc: BaseException) -> bool:
     """
     text = f"{type(exc).__name__}: {exc}".lower()
     return "invalid_grant" in text or "token has been expired or revoked" in text
+
+
+def is_missing_gmail_scope(exc: BaseException) -> bool:
+    """A sign-in grant without Gmail permission requires another consent."""
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "invalid_scope", "insufficientpermissions", "access_token_scope_insufficient",
+    ))
 
 
 def _try_lock(conn, user_id: uuid.UUID) -> bool:
@@ -195,10 +207,15 @@ def scan_one(
     try:
         summary = run_scan(settings, user=user, limiter=limiter, limit=remaining)
     except Exception as exc:  # noqa: BLE001 — one account must not end the cycle
-        if is_invalid_grant(exc):
+        if is_invalid_grant(exc) or is_missing_gmail_scope(exc):
             log.warning("Gmail access for %s is no longer valid.", candidate.email)
             db.set_needs_reconsent(conn, candidate.user_id)
-            _record_failed_run(conn, candidate.user_id, str(exc))
+            reason = (
+                "Gmail permission is missing. Reconnect Gmail and select the "
+                "permission to view your email messages and settings."
+                if is_missing_gmail_scope(exc) else str(exc)
+            )
+            _record_failed_run(conn, candidate.user_id, reason)
             return True
 
         log.exception("Scan failed for %s", candidate.email)
@@ -294,6 +311,7 @@ def run_worker(settings: Settings, *, once: bool = False) -> None:
             with db.connect(settings) as conn:
                 while True:
                     run_cycle(settings, conn, limiter)
+                    conn.commit()
                     if once:
                         return
                     time.sleep(settings.worker_poll_seconds)

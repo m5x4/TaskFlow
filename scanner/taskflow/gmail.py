@@ -315,13 +315,14 @@ class MessageWindow:
         return self.total > len(self.ids)
 
 
-def list_message_ids(service, query: str, limit: int) -> MessageWindow:
+def list_message_ids(service, query: str, limit: int | None) -> MessageWindow:
     """The oldest `limit` messages matching `query`, oldest first.
 
     The whole window is listed even though only `limit` of it is returned,
     because Gmail pages newest-first and the messages this scan wants are on
     the last page. Listing costs one cheap ID-only call per 100 messages;
     extraction is the expensive part, and that stays capped at `limit`.
+    None returns all IDs so whitelist scans can dedupe before applying a cap.
     """
     ids: list[str] = []
     page_token: str | None = None
@@ -347,6 +348,14 @@ def list_message_ids(service, query: str, limit: int) -> MessageWindow:
 
     chronological = list(reversed(ids))
     return MessageWindow(ids=chronological[:limit], total=len(chronological))
+
+
+def fetch_sender_metadata(service, message_id: str) -> tuple[str, float]:
+    """Check From and arrival time before downloading a body."""
+    raw = service.users().messages().get(
+        userId="me", id=message_id, format="metadata", metadataHeaders=["From"],
+    ).execute()
+    return _header(raw.get("payload", {}), "From"), int(raw["internalDate"]) / 1000
 
 
 def fetch_message(service, message_id: str, max_chars: int) -> EmailMessage:

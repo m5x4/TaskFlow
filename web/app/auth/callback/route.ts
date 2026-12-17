@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { fetchGmailAccount, persistProviderToken } from "@/lib/accounts";
 import { createAuthClient, safeNext } from "@/lib/auth";
+import { verifyGmailGrant } from "@/lib/gmailGrant";
 
 /**
  * Where Google sends the user back.
@@ -52,6 +53,9 @@ export async function GET(request: NextRequest) {
 
   if (refreshToken) {
     try {
+      // Google can issue a sign-in token even when the Gmail checkbox was
+      // declined. Do not replace a working grant with that limited token.
+      await verifyGmailGrant(data.session.provider_token);
       await persistProviderToken(user.id, email, refreshToken);
     } catch (cause) {
       // Signed in but the token did not stick — a missing or wrong
