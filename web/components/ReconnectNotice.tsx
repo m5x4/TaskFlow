@@ -19,11 +19,11 @@ export function ReconnectNotice({ connected }: { connected: boolean }) {
                  dark:border-[#5b4a25] dark:bg-[#251f13]"
     >
       <h2 className="text-sm font-semibold">
-        {connected ? "Gmail access has expired" : "Gmail is not connected"}
+        {connected ? "Gmail needs reconnecting" : "Gmail is not connected"}
       </h2>
       <p className="muted mt-1 text-xs">
         {connected
-          ? "Google is no longer accepting the stored permission — usually because it was revoked, or the consent lapsed. Scans will keep failing until you reconnect."
+          ? "Gmail permission is missing or no longer valid. Reconnect and select the permission to view your email messages and settings. Access is read-only."
           : "TaskFlow cannot read your mail yet, so there is nothing to turn into tasks."}
       </p>
       <Link href="/connect" className="btn-primary mt-3 inline-block">

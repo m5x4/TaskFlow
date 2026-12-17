@@ -122,6 +122,14 @@ def is_invalid_grant(exc: BaseException) -> bool:
     return "invalid_grant" in text or "token has been expired or revoked" in text
 
 
+def is_missing_gmail_scope(exc: BaseException) -> bool:
+    """A sign-in grant without Gmail permission requires another consent."""
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "invalid_scope", "insufficientpermissions", "access_token_scope_insufficient",
+    ))
+
+
 def _try_lock(conn, user_id: uuid.UUID) -> bool:
     """Take a per-user advisory lock, or report that someone else holds it.
 
@@ -195,10 +203,15 @@ def scan_one(
     try:
         summary = run_scan(settings, user=user, limiter=limiter, limit=remaining)
     except Exception as exc:  # noqa: BLE001 — one account must not end the cycle
-        if is_invalid_grant(exc):
+        if is_invalid_grant(exc) or is_missing_gmail_scope(exc):
             log.warning("Gmail access for %s is no longer valid.", candidate.email)
             db.set_needs_reconsent(conn, candidate.user_id)
-            _record_failed_run(conn, candidate.user_id, str(exc))
+            reason = (
+                "Gmail permission is missing. Reconnect Gmail and select the "
+                "permission to view your email messages and settings."
+                if is_missing_gmail_scope(exc) else str(exc)
+            )
+            _record_failed_run(conn, candidate.user_id, reason)
             return True
 
         log.exception("Scan failed for %s", candidate.email)
