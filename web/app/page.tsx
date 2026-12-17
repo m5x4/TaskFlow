@@ -1,7 +1,11 @@
+import { AccountBar } from "@/components/AccountBar";
 import { Board } from "@/components/Board";
 import { FilterBar } from "@/components/FilterBar";
+import { ReconnectNotice } from "@/components/ReconnectNotice";
 import { ScanPanel } from "@/components/ScanPanel";
 import { SetupNotice } from "@/components/SetupNotice";
+import { fetchGmailAccount } from "@/lib/accounts";
+import { requireUser } from "@/lib/auth";
 import { fetchLastMeasuredScan, fetchLastScan, fetchTasks } from "@/lib/queries";
 import { isConfigured } from "@/lib/supabase";
 import { relativeTime, type Status, type Task } from "@/lib/types";
@@ -29,6 +33,8 @@ export default async function BoardPage({
     );
   }
 
+  const user = await requireUser();
+
   const params = await searchParams;
   const showAll = params.all === "1";
   const statuses: Status[] = showAll
@@ -38,11 +44,13 @@ export default async function BoardPage({
   let tasks: Task[];
   let lastScan: Awaited<ReturnType<typeof fetchLastScan>>;
   let measuredScan: Awaited<ReturnType<typeof fetchLastMeasuredScan>>;
+  let account: Awaited<ReturnType<typeof fetchGmailAccount>>;
   try {
-    [tasks, lastScan, measuredScan] = await Promise.all([
-      fetchTasks({ statuses, category: params.category }),
-      fetchLastScan(),
-      fetchLastMeasuredScan(),
+    [tasks, lastScan, measuredScan, account] = await Promise.all([
+      fetchTasks(user.id, { statuses, category: params.category }),
+      fetchLastScan(user.id),
+      fetchLastMeasuredScan(user.id),
+      fetchGmailAccount(user.id),
     ]);
   } catch (error) {
     return (
@@ -63,6 +71,8 @@ export default async function BoardPage({
 
   return (
     <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+      <AccountBar email={user.email} />
+
       <header className="mb-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h1 className="text-lg font-semibold">Website tasks</h1>
@@ -75,10 +85,16 @@ export default async function BoardPage({
           </p>
         </div>
         <p className="muted mt-1 text-xs">
-          Extracted from email, sorted by urgency and impact. Edits you make
-          here are never overwritten by a later scan.
+          Extracted from your email, sorted by urgency and impact. Edits you
+          make here are never overwritten by a later scan.
         </p>
       </header>
+
+      {(!account || account.needs_reconsent) && (
+        <div className="mb-4">
+          <ReconnectNotice connected={Boolean(account)} />
+        </div>
+      )}
 
       <div className="mb-4">
         <ScanPanel
@@ -102,7 +118,7 @@ export default async function BoardPage({
           steps={
             params.category
               ? undefined
-              : ["cd scanner", "python -m taskflow scan", "Refresh this page"]
+              : ["Press Scan now above", "Give it a minute to read your inbox"]
           }
         />
       ) : (

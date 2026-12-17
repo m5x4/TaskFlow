@@ -4,10 +4,14 @@
     python -m taskflow auth        one-time Gmail consent
     python -m taskflow init-db     apply migrations
     python -m taskflow scan        fetch new mail and extract tasks
+    python -m taskflow worker      scan every connected account on a loop
     python -m taskflow list        show open tasks
     python -m taskflow show <id>   full detail for one task
     python -m taskflow done <id>   mark a task done
     python -m taskflow map         backfill file suggestions
+
+    python -m taskflow backfill-user --email <address>
+                                   claim pre-sign-in rows for a user
 """
 
 from __future__ import annotations
@@ -20,8 +24,10 @@ import click
 from . import db, gmail
 from .config import ConfigError, load_settings
 from .models import BUCKET_ORDER
-from .pipeline import backfill_files, describe_task, run_scan
+from .pipeline import ScanUser, backfill_files, describe_task, run_scan
 from .repo_index import build_index
+from .token_crypto import TokenCryptoError, decrypt_token
+from .worker import run_worker
 
 BUCKET_LABELS = {
     "do_now": "DO NOW",
@@ -51,6 +57,15 @@ def _configure_logging(verbose: bool) -> None:
     # The genai SDK announces automatic function calling on every request. We
     # pass no tools, so the notice is pure noise.
     logging.getLogger("google_genai").setLevel(logging.WARNING)
+
+
+def _flagged_accounts(conn) -> list[str]:
+    """Addresses whose stored grant Google has stopped honouring."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "select email from gmail_accounts where needs_reconsent order by email"
+        )
+        return [r["email"] for r in cur.fetchall()]
 
 
 def _fail(message: str) -> None:
@@ -148,6 +163,25 @@ def doctor() -> None:
         try:
             version = db.check_connection(settings)
             click.secho(f"  connected — {version.split(',')[0]}", fg="green")
+
+            # Migration 005 leaves user_id nullable rather than failing when
+            # rows predate sign-in, so the gap has to be reported somewhere or
+            # it is invisible until someone wonders why the constraint is not
+            # there.
+            with db.connect(settings) as conn:
+                unowned = db.unowned_row_counts(conn)
+                total = sum(unowned.values())
+                if total:
+                    detail = ", ".join(f"{n} {t}" for t, n in unowned.items() if n)
+                    click.secho(
+                        f"  {total} row(s) have no owner ({detail})", fg="yellow"
+                    )
+                    click.echo(
+                        "    These predate sign-in. Claim them with:\n"
+                        "      python -m taskflow backfill-user --email <your address>"
+                    )
+                else:
+                    click.secho("  every row has an owner", fg="green")
         except Exception as exc:  # noqa: BLE001
             ok = False
             click.secho(f"  cannot connect: {exc}", fg="red")
@@ -214,14 +248,52 @@ def doctor() -> None:
                     if alt:
                         click.secho(f"  try GEMINI_MODEL={alt}", fg="yellow")
 
+    # Connected accounts first: once sign-in is live these are the grants that
+    # actually matter, and token.json is a leftover from single-user days whose
+    # expiry says nothing about whether the worker can read anyone's mail.
+    if settings.database_url:
+        try:
+            with db.connect(settings) as conn:
+                accounts = db.list_scan_candidates(conn)
+                flagged = _flagged_accounts(conn)
+        except Exception:  # noqa: BLE001 — the database section already reported
+            accounts, flagged = [], []
+
+        if accounts or flagged:
+            click.echo("\nConnected accounts")
+            for row in accounts:
+                try:
+                    token = decrypt_token(
+                        row["refresh_token_enc"], settings.gmail_token_enc_key
+                    )
+                    creds = gmail.credentials_from_refresh_token(settings, token)
+                    address = gmail.account_email(
+                        gmail.build_service(settings, credentials=creds)
+                    )
+                    click.secho(f"  {address} — read-only access works", fg="green")
+                except ConfigError as exc:
+                    ok = False
+                    click.secho(f"  {row['email']}: {exc}", fg="red")
+                except Exception as exc:  # noqa: BLE001
+                    ok = False
+                    click.secho(f"  {row['email']}: {exc}", fg="red")
+            for address in flagged:
+                ok = False
+                click.secho(
+                    f"  {address} — needs to reconnect Gmail on the board", fg="red"
+                )
+
     if settings.gmail_token_path.exists():
-        click.echo("\nGmail")
+        click.echo("\nLocal token.json (single-user scans only)")
         try:
             service = gmail.build_service(settings)
             click.secho(f"  authorized as {gmail.account_email(service)} (read-only)", fg="green")
         except Exception as exc:  # noqa: BLE001
-            ok = False
-            click.secho(f"  cannot reach Gmail: {exc}", fg="red")
+            # Not a failure of the deployment: the worker never reads this file.
+            # Only `scan` without --user does, so a stale token here is worth
+            # reporting but must not make an otherwise healthy install look ill.
+            click.secho(f"  expired or revoked — run `auth --force` if you", fg="yellow")
+            click.secho(f"  still use single-user scans ({exc})", fg="yellow")
 
     if settings.target_repo_path:
         index = build_index(settings.target_repo_path, settings.max_index_files)
@@ -276,11 +348,187 @@ def init_db_cmd() -> None:
         click.secho(f"applied {name}", fg="green")
 
 
+@cli.command("backfill-user")
+@click.option("--email", required=True, help="The signed-in Google address to claim rows for.")
+@click.option("--dry-run", is_flag=True, help="Report what would change and stop.")
+@click.option(
+    "--purge-duplicates",
+    is_flag=True,
+    help="Delete leftover rows the account already has a copy of.",
+)
+def backfill_user_cmd(email: str, dry_run: bool, purge_duplicates: bool) -> None:
+    """Assign pre-sign-in rows to a user.
+
+    Everything scanned before sign-in existed has no owner, and belongs to
+    whoever was running the scanner. Run this once, after that person has signed
+    in to the board for the first time — the account has to exist before its
+    rows can point at it, which is why this is a command and not a migration.
+    """
+    try:
+        settings = load_settings(require_api_key=False)
+        with db.connect(settings) as conn:
+            try:
+                user_id = db.user_id_for_email(conn, email)
+            except Exception as exc:  # noqa: BLE001
+                _fail(
+                    f"could not read auth.users: {exc}\n\n"
+                    "This command only works against Supabase, where sign-in "
+                    "lives. A plain Postgres database has no auth schema."
+                )
+                return
+
+            if user_id is None:
+                _fail(
+                    f"no signed-in user found for {email}.\n\n"
+                    "Sign in to the board with that Google account first — the "
+                    "account is created on first sign-in, and this command "
+                    "needs its id to point the old rows at."
+                )
+                return
+
+            before = db.unowned_row_counts(conn)
+            total = sum(before.values())
+            if total == 0:
+                click.secho("Nothing to do — every row already has an owner.", fg="green")
+                return
+
+            click.echo(f"{email} is {user_id}")
+            for table, n in before.items():
+                click.echo(f"  {n:>6} unowned in {table}")
+
+            if dry_run:
+                conflicts = db.purge_unowned_duplicates(conn, user_id, dry_run=True)
+                blocked = sum(conflicts.values())
+                if blocked:
+                    click.secho(
+                        f"\n{blocked} of these already exist under this account and "
+                        "would be left behind.\nRe-run with --purge-duplicates to "
+                        "delete the older copies.",
+                        fg="yellow",
+                    )
+                click.echo("\nDry run — nothing was changed.")
+                return
+
+            moved = db.backfill_user_id(conn, user_id)
+            for table, n in moved.items():
+                click.secho(f"  claimed {n} in {table}", fg="green")
+
+            left = db.unowned_row_counts(conn)
+            if sum(left.values()) == 0:
+                click.secho("\nEvery row now has an owner.", fg="green")
+                return
+
+            # Left behind because claiming them would collide with a row the
+            # account already has — the same message scanned twice, once before
+            # sign-in and once after.
+            click.secho(
+                f"\n{sum(left.values())} rows were left unowned because this "
+                "account already has a copy of them:",
+                fg="yellow",
+            )
+            for table, n in left.items():
+                if n:
+                    click.echo(f"  {n:>6} in {table}")
+
+            if not purge_duplicates:
+                click.echo(
+                    "\nThe copies under your account are the newer ones. Delete "
+                    "the older duplicates with:\n"
+                    f"    python -m taskflow backfill-user --email {email} "
+                    "--purge-duplicates"
+                )
+                return
+
+            purged = db.purge_unowned_duplicates(conn, user_id)
+            for table, n in purged.items():
+                if n:
+                    click.secho(f"  deleted {n} duplicate rows from {table}", fg="green")
+            click.secho("\nEvery row now has an owner.", fg="green")
+
+    except ConfigError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"backfill failed: {exc}")
+
+
+def _resolve_scan_user(settings, email: str):
+    """Build a ScanUser from a stored Gmail grant, or exit with the reason."""
+    with db.connect(settings) as conn:
+        try:
+            user_id = db.user_id_for_email(conn, email)
+        except Exception as exc:  # noqa: BLE001
+            _fail(
+                f"could not read auth.users: {exc}\n\n"
+                "--user only works against Supabase, where sign-in lives."
+            )
+            return None
+
+        if user_id is None:
+            _fail(f"no signed-in user found for {email}.")
+            return None
+
+        account = db.get_gmail_account(conn, user_id)
+        if account is None:
+            _fail(
+                f"{email} has signed in but has not granted Gmail access.\n"
+                "Open the board and use Connect Gmail."
+            )
+            return None
+
+    try:
+        refresh_token = decrypt_token(
+            account["refresh_token_enc"], settings.gmail_token_enc_key
+        )
+    except TokenCryptoError as exc:
+        _fail(f"stored token for {email} could not be read: {exc}")
+        return None
+
+    return ScanUser(
+        user_id=user_id,
+        email=account["email"],
+        credentials=gmail.credentials_from_refresh_token(settings, refresh_token),
+        gmail_query=account["gmail_query"],
+        initial_lookback_days=account["initial_lookback_days"],
+        max_emails_per_scan=account["max_emails_per_scan"],
+    )
+
+
+@cli.command()
+@click.option("--once", is_flag=True, help="Run one cycle and exit.")
+def worker(once: bool) -> None:
+    """Scan every connected account on a schedule.
+
+    The long-running counterpart to `scan`: it serves the Scan now button and
+    the periodic sweep for all users at once. This is what launchd should run
+    instead of `scan` once sign-in is live.
+    """
+    try:
+        settings = load_settings()
+        run_worker(settings, once=once)
+    except ConfigError as exc:
+        _fail(str(exc))
+    except KeyboardInterrupt:
+        click.echo("\nStopped.", err=True)
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"worker failed: {exc}")
+
+
 @cli.command()
 @click.option("--limit", type=int, help="Max emails this run (default from .env).")
 @click.option("--dry-run", is_flag=True, help="Read and extract, but write nothing.")
-def scan(limit: int | None, dry_run: bool) -> None:
-    """Fetch new mail and extract tasks."""
+@click.option(
+    "--user",
+    "user_email",
+    help="Scan this signed-in account instead of the local token.json.",
+)
+def scan(limit: int | None, dry_run: bool, user_email: str | None) -> None:
+    """Fetch new mail and extract tasks.
+
+    Without --user this is the original single-user scan: it reads token.json
+    and writes rows with no owner. With it, the account's stored Gmail grant is
+    used and everything written belongs to them — the same path the worker
+    takes, runnable by hand for one account.
+    """
 
     def start(total: int, skipped: int, per_minute: int, eta_seconds: float) -> None:
         if not total:
@@ -303,8 +551,10 @@ def scan(limit: int | None, dry_run: bool) -> None:
 
     try:
         settings = load_settings()
+        scan_user = _resolve_scan_user(settings, user_email) if user_email else None
         summary = run_scan(
             settings,
+            user=scan_user,
             limit=limit,
             dry_run=dry_run,
             on_progress=progress,

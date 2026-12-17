@@ -88,6 +88,8 @@ export type SourceEmail = {
 
 export type Task = {
   id: string;
+  /** The owner. Every query filters on it; see lib/queries.ts. */
+  user_id: string | null;
   email_id: string;
   title: string;
   description: string;
@@ -108,6 +110,8 @@ export type Task = {
 
 export type ScanRun = {
   id: string;
+  /** Whose scan. Null only for runs predating sign-in. */
+  user_id: string | null;
   started_at: string;
   finished_at: string | null;
   emails_seen: number;

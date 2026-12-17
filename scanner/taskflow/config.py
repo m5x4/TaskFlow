@@ -62,6 +62,23 @@ class Settings:
     target_repo_path: Path | None
     max_index_files: int
 
+    # Multi-user fields. All have defaults, so single-user runs and the
+    # Settings literal in test_db.py keep working without naming any of them.
+    #
+    # The key is empty rather than required because the commands that need it
+    # (worker, and scan --user) validate it themselves; `scan --dry-run` and
+    # `auth` have no business failing over an encryption key they never touch.
+    gmail_token_enc_key: str = ""
+    google_client_id: str = ""
+    google_client_secret: str = ""
+
+    # Every user's mail is extracted with the same free-tier Gemini key, so one
+    # large mailbox can spend the day's quota before anyone else is served.
+    gemini_daily_emails_per_user: int = 100
+
+    worker_poll_seconds: int = 15
+    scan_interval_seconds: int = 1800
+
     @property
     def has_repo(self) -> bool:
         """Whether file suggestions can be produced at all."""
@@ -110,4 +127,10 @@ def load_settings(require_db: bool = True, require_api_key: bool = True) -> Sett
         initial_lookback_days=_int_env("INITIAL_LOOKBACK_DAYS", 7),
         target_repo_path=target_repo_path,
         max_index_files=_int_env("MAX_INDEX_FILES", 400),
+        gmail_token_enc_key=os.getenv("GMAIL_TOKEN_ENC_KEY", "").strip(),
+        google_client_id=os.getenv("GOOGLE_CLIENT_ID", "").strip(),
+        google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET", "").strip(),
+        gemini_daily_emails_per_user=_int_env("GEMINI_DAILY_EMAILS_PER_USER", 100),
+        worker_poll_seconds=_int_env("WORKER_POLL_SECONDS", 15),
+        scan_interval_seconds=_int_env("SCAN_INTERVAL_SECONDS", 1800),
     )

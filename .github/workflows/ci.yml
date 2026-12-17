@@ -35,6 +35,13 @@ jobs:
         working-directory: scanner
         run: python test_extract.py
 
+      # Pins the stored-token format against web/lib/tokenCrypto.ts using
+      # committed fixtures and a dummy key — no secret, no network. A drift here
+      # would otherwise surface as every user's scan failing to authenticate.
+      - name: Run token encryption suite
+        working-directory: scanner
+        run: python test_crypto.py
+
   database:
     name: Database integration tests
     runs-on: ubuntu-latest
