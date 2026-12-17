@@ -19,6 +19,7 @@ from psycopg.rows import dict_row
 
 from .config import SCANNER_ROOT, ConfigError, Settings
 from .models import EmailMessage, ExtractedTask, clamp_confidence, parse_due_date
+from .whitelist import ApprovedSender
 
 MIGRATIONS_DIR = SCANNER_ROOT.parent / "migrations"
 
@@ -125,6 +126,7 @@ def last_covered_epoch(
             select max(covered_through_epoch) as epoch
               from scan_runs
              where error is null and finished_at is not null
+               and scan_kind = 'normal'
                and user_id is not distinct from %s
             """,
             (user_id,),
@@ -133,12 +135,45 @@ def last_covered_epoch(
     return (row or {}).get("epoch")
 
 
+def approved_senders(conn, user_id: uuid.UUID) -> list[ApprovedSender]:
+    rows = conn.execute(
+        "select email, added_at, backfill_before from sender_whitelist "
+        "where user_id = %s order by email", (user_id,),
+    ).fetchall()
+    return [ApprovedSender(**row) for row in rows]
+
+
+def scan_checkpoint(conn, user_id: uuid.UUID) -> tuple[int | None, uuid.UUID | None, bool]:
+    row = conn.execute(
+        "select scan_checkpoint_at, scan_checkpoint_version, scan_checkpoint_override "
+        "from gmail_accounts where user_id = %s", (user_id,),
+    ).fetchone()
+    if not row:
+        return None, None, False
+    when = row["scan_checkpoint_at"]
+    return (int(when.timestamp()) if when else None,
+            row["scan_checkpoint_version"], row["scan_checkpoint_override"])
+
+
+def complete_sender_backfills(conn, user_id: uuid.UUID, senders: list[ApprovedSender]) -> None:
+    # A removed/re-added sender or a newer request must survive an older scan.
+    for sender in senders:
+        conn.execute(
+            "update sender_whitelist set backfill_before = null "
+            "where user_id = %s and email = %s and added_at = %s and backfill_before = %s",
+            (user_id, sender.email, sender.added_at, sender.backfill_before),
+        )
+    conn.execute("update gmail_accounts set scan_requested_at = now() where user_id = %s", (user_id,))
+    conn.commit()
+
+
 def start_scan_run(
     conn: psycopg.Connection,
     *,
     user_id: UserId = None,
     progress_total: int = 0,
     backlog_total: int | None = None,
+    scan_kind: str = 'normal',
 ) -> uuid.UUID:
     """Open a run row. `progress_total` is the todo count, not the window size.
 
@@ -149,12 +184,12 @@ def start_scan_run(
     with conn.cursor() as cur:
         cur.execute(
             """
-            insert into scan_runs (user_id, progress_total, backlog_total,
+            insert into scan_runs (user_id, progress_total, backlog_total, scan_kind,
                                    heartbeat_at)
-            values (%s, %s, %s, now())
+            values (%s, %s, %s, %s, now())
             returning id
             """,
-            (user_id, progress_total, backlog_total),
+            (user_id, progress_total, backlog_total, scan_kind),
         )
         run_id = cur.fetchone()["id"]
     conn.commit()
@@ -192,6 +227,30 @@ def update_scan_progress(
     conn.commit()
 
 
+def set_scan_workload(conn, run_id: uuid.UUID, total: int, backlog: int) -> None:
+    conn.execute(
+        "update scan_runs set progress_total = %s, backlog_total = %s, "
+        "heartbeat_at = now(), progress_subject = null where id = %s",
+        (total, backlog, run_id),
+    )
+    conn.commit()
+
+
+def update_scan_totals(
+    conn, run_id: uuid.UUID, *, emails_seen: int, tasks_created: int, tasks_updated: int,
+) -> None:
+    """Publish saved work in the email's transaction. The caller commits.
+
+    The board uses emails_seen as its refresh signal, so it must become visible
+    in the same commit as the email and its tasks, never before them.
+    """
+    conn.execute(
+        "update scan_runs set emails_seen = %s, tasks_created = %s, "
+        "tasks_updated = %s, heartbeat_at = now() where id = %s",
+        (emails_seen, tasks_created, tasks_updated, run_id),
+    )
+
+
 def finish_scan_run(
     conn: psycopg.Connection,
     run_id: uuid.UUID,
@@ -203,6 +262,7 @@ def finish_scan_run(
     covered_through_epoch: int | None,
     emails_deferred: int = 0,
     error: str | None = None,
+    checkpoint_version: uuid.UUID | None = None,
 ) -> None:
     with conn.cursor() as cur:
         cur.execute(
@@ -230,6 +290,17 @@ def finish_scan_run(
                 error,
                 run_id,
             ),
+        )
+    # Save only a complete normal scan, and only if the user has not changed
+    # the checkpoint while this run was working from its earlier snapshot.
+    if covered_through_epoch is not None and not error and not emails_deferred and checkpoint_version is not None:
+        conn.execute(
+            "update gmail_accounts a set scan_checkpoint_at = to_timestamp(%s), "
+            "scan_checkpoint_override = false from scan_runs s "
+            "where s.id = %s and s.scan_kind = 'normal' and a.user_id = s.user_id "
+            "and a.scan_checkpoint_version = %s "
+            "and (a.scan_checkpoint_at is null or a.scan_checkpoint_at <= to_timestamp(%s))",
+            (covered_through_epoch, run_id, checkpoint_version, covered_through_epoch),
         )
     conn.commit()
 
@@ -419,6 +490,7 @@ def list_tasks(
           from tasks t
           join emails e on e.id = t.email_id
          where t.status = any(%s)
+           and t.deleted_at is null
            and t.user_id is not distinct from %s
     """
     params: list[Any] = [list(statuses), user_id]
@@ -450,6 +522,7 @@ def get_task(
               from tasks t
               join emails e on e.id = t.email_id
              where t.id::text = %s
+               and t.deleted_at is null
                and t.user_id is not distinct from %s
             """,
             (task_id, user_id),
@@ -479,6 +552,7 @@ def set_status(
             update tasks
                set status = %s, manually_edited = true
              where id::text = %s
+               and deleted_at is null
                and user_id is not distinct from %s
             """,
             (status, task_id, user_id),
@@ -498,6 +572,7 @@ def tasks_needing_files(
             select t.id, t.title, t.description, t.category
               from tasks t
              where t.status in ('open', 'in_progress')
+               and t.deleted_at is null
                and t.user_id is not distinct from %s
                and not exists (select 1 from task_files f where f.task_id = t.id)
              order by t.created_at desc
@@ -606,6 +681,7 @@ def list_scan_candidates(conn: psycopg.Connection) -> list[dict[str, Any]]:
         cur.execute(
             """
             select a.user_id, a.email, a.refresh_token_enc, a.scan_requested_at,
+                   exists (select 1 from sender_whitelist w where w.user_id = a.user_id) as has_senders,
                    a.gmail_query, a.initial_lookback_days, a.max_emails_per_scan,
                    r.id           as last_run_id,
                    r.started_at   as last_started_at,

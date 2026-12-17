@@ -1,12 +1,15 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { randomUUID } from "node:crypto";
 
 import { redirect } from "next/navigation";
 
-import { fetchGmailAccount, requestScan } from "@/lib/accounts";
+import { fetchApprovedSenders, fetchGmailAccount, requestScan } from "@/lib/accounts";
+import { parseSenderAddresses } from "@/lib/whitelist";
+import { parseCheckpointInput } from "@/lib/checkpoint";
 import { createAuthClient, requireUser } from "@/lib/auth";
-import { fetchLastScan } from "@/lib/queries";
+import { fetchInboxUpToDateAt, fetchLastScan } from "@/lib/queries";
 import { getSupabase } from "@/lib/supabase";
 import {
   BUCKETS,
@@ -78,6 +81,7 @@ async function applyUpdate(
     .update({ ...patch, manually_edited: true })
     .eq("id", id)
     .eq("user_id", uid)
+    .is("deleted_at", null)
     .select("id");
 
   if (error) throw new Error(error.message);
@@ -160,6 +164,7 @@ export async function moveTaskToBucket(
       .select("urgency, impact, priority_bucket")
       .eq("id", id)
       .eq("user_id", uid)
+      .is("deleted_at", null)
       .maybeSingle();
 
     if (error) throw new Error(error.message);
@@ -188,6 +193,48 @@ export async function dismissTask(formData: FormData) {
   await applyUpdate(uid, id, { status: "wont_do" });
 }
 
+export async function deleteBoardTask(id: string): Promise<
+  { deleted: true; deletedAt: string } | { deleted: false; reason: string }
+> {
+  const { id: uid } = await requireUser();
+  if (!UUID.test(id)) return { deleted: false, reason: "Invalid task id" };
+  try {
+    const { data, error } = await getSupabase().from("tasks")
+      .update({ deleted_at: new Date().toISOString(), manually_edited: true })
+      .eq("id", id).eq("user_id", uid).is("deleted_at", null)
+      .select("id, deleted_at").maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) throw new Error("That task no longer exists, or is not yours.");
+    revalidatePath("/");
+    revalidatePath(`/task/${id}`);
+    return { deleted: true, deletedAt: data.deleted_at };
+  } catch (error) {
+    return { deleted: false, reason: error instanceof Error ? error.message : "Could not delete task." };
+  }
+}
+
+export async function undoBoardTaskDeletion(id: string, deletedAt: string): Promise<
+  { restored: true } | { restored: false; reason: string }
+> {
+  const { id: uid } = await requireUser();
+  if (!UUID.test(id) || typeof deletedAt !== "string" || deletedAt.length > 40 || !Number.isFinite(Date.parse(deletedAt))) {
+    return { restored: false, reason: "Invalid deletion" };
+  }
+  try {
+    const { data, error } = await getSupabase().from("tasks")
+      .update({ deleted_at: null })
+      .eq("id", id).eq("user_id", uid).eq("deleted_at", deletedAt)
+      .select("id");
+    if (error) throw new Error(error.message);
+    if (!data?.length) throw new Error("That deletion is no longer available to undo.");
+    revalidatePath("/");
+    revalidatePath(`/task/${id}`);
+    return { restored: true };
+  } catch (error) {
+    return { restored: false, reason: error instanceof Error ? error.message : "Could not restore task." };
+  }
+}
+
 /**
  * Scanning.
  *
@@ -208,6 +255,9 @@ export type ScanTrigger =
 
 export async function startScan(): Promise<ScanTrigger> {
   const { id: uid } = await requireUser();
+  if (!(await fetchApprovedSenders(uid)).length) {
+    return { started: false, reason: "Add a sender to start scanning." };
+  }
 
   // Refusing while a scan is in flight is not politeness — two scanners racing
   // can advance the watermark past mail neither has processed, which is the bug
@@ -225,7 +275,7 @@ export async function startScan(): Promise<ScanTrigger> {
   if (account.needs_reconsent) {
     return {
       started: false,
-      reason: "Gmail access has expired. Reconnect to scan again.",
+      reason: "Gmail permission is missing or no longer valid. Reconnect to scan again.",
     };
   }
 
@@ -251,13 +301,17 @@ export async function startScan(): Promise<ScanTrigger> {
 export async function getScanStatus(): Promise<{
   run: ScanRun | null;
   active: boolean;
+  upToDateAt: string | null;
+  checkpointAt: string | null;
 }> {
   const { id: uid } = await requireUser();
-  const run = await fetchLastScan(uid);
-  return { run, active: isScanActive(run) };
+  const [run, upToDateAt, account] = await Promise.all([
+    fetchLastScan(uid), fetchInboxUpToDateAt(uid), fetchGmailAccount(uid),
+  ]);
+  return { run, active: isScanActive(run), upToDateAt, checkpointAt: account?.scan_checkpoint_at ?? null };
 }
 
-/** Pull fresh task rows onto the board once a scan finishes. */
+/** Pull committed task rows onto the current board during and after a scan. */
 export async function refreshBoard() {
   revalidatePath("/");
 }
@@ -266,4 +320,72 @@ export async function signOut() {
   const supabase = await createAuthClient();
   await supabase.auth.signOut();
   redirect("/login");
+}
+
+export type SenderResult = { error?: string };
+
+export async function saveScanCheckpoint(value: string): Promise<{
+  error?: string; checkpointAt?: string;
+}> {
+  const { id: uid } = await requireUser();
+  try {
+    const checkpointAt = parseCheckpointInput(value);
+    const { data, error } = await getSupabase().from("gmail_accounts").update({
+      scan_checkpoint_at: checkpointAt,
+      scan_checkpoint_override: true,
+      scan_checkpoint_version: randomUUID(),
+    }).eq("user_id", uid).select("user_id");
+    if (error) throw new Error(error.message);
+    if (!data?.length) throw new Error("Connect Gmail before saving a checkpoint.");
+    revalidatePath("/");
+    return { checkpointAt };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Could not save checkpoint." };
+  }
+}
+
+export async function addApprovedSenders(formData: FormData): Promise<SenderResult> {
+  const { id: uid } = await requireUser();
+  try {
+    const emails = parseSenderAddresses(String(formData.get("emails") ?? ""));
+    const { error } = await getSupabase().rpc("add_whitelist_senders", {
+      p_user_id: uid, p_emails: emails, p_backfill: formData.get("backfill") === "on",
+    });
+    if (error) throw new Error(error.message);
+    revalidatePath("/");
+    return {};
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Could not add senders." };
+  }
+}
+
+export async function removeApprovedSender(email: string): Promise<SenderResult> {
+  const { id: uid } = await requireUser();
+  try {
+    const [address] = parseSenderAddresses(email);
+    const { error } = await getSupabase().from("sender_whitelist")
+      .delete().eq("user_id", uid).eq("email", address);
+    if (error) throw new Error(error.message);
+    revalidatePath("/");
+    return {};
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Could not remove sender." };
+  }
+}
+
+export async function scanSenderHistory(email: string): Promise<SenderResult> {
+  const { id: uid } = await requireUser();
+  try {
+    const [address] = parseSenderAddresses(email);
+    const { data, error } = await getSupabase().from("sender_whitelist")
+      .update({ backfill_before: new Date().toISOString() })
+      .eq("user_id", uid).eq("email", address).select("email");
+    if (error) throw new Error(error.message);
+    if (!data?.length) throw new Error("That sender is no longer on your list.");
+    await requestScan(uid);
+    revalidatePath("/");
+    return {};
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Could not queue historical scan." };
+  }
 }

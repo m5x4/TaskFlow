@@ -4,11 +4,11 @@ import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 
 import { getScanStatus, refreshBoard, startScan } from "@/app/actions";
 import { isScanActive, type ScanRun } from "@/lib/types";
+import { inboxStatusText, scanBoardVersion } from "@/lib/scanStatus";
+import { ScanCheckpoint } from "./ScanCheckpoint";
 
 /*
- * The only Client Component on the board.
- *
- * It exists because a scan takes minutes: the request that starts one cannot
+ * A scan takes minutes: the request that starts one cannot
  * wait for it, so progress has to be pulled rather than rendered once. Polling
  * goes back through Server Actions because lib/supabase.ts imports `server-only`
  * — the secret key never reaches the browser.
@@ -60,20 +60,29 @@ function etaLabel(run: ScanRun, perMinute = 12): string | null {
 export function ScanPanel({
   initial,
   initialBacklog,
+  initialUpToDateAt,
+  initialCheckpointAt,
+  checkpointEnabled,
+  paused = false,
 }: {
   initial: ScanRun | null;
   initialBacklog: number;
+  initialUpToDateAt: string | null;
+  initialCheckpointAt: string | null;
+  checkpointEnabled: boolean;
+  paused?: boolean;
 }) {
   const [run, setRun] = useState<ScanRun | null>(initial);
   const [active, setActive] = useState(() => isScanActive(initial));
   const [starting, setStarting] = useState(false);
   const [backlog, setBacklog] = useState(initialBacklog);
+  const [upToDateAt, setUpToDateAt] = useState(initialUpToDateAt);
+  const [checkpointAt, setCheckpointAt] = useState(initialCheckpointAt);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
 
-  // Separates "a scan finished while we watched" from a finished run that was
-  // already on screen at load, so the board only refetches for the former.
-  const wasBusy = useRef(active);
+  const lastBoardVersion = useRef(scanBoardVersion(initial));
+  const polling = useRef(false);
 
   /*
    * Handover from the queued request to its database row.
@@ -92,9 +101,14 @@ export function ScanPanel({
   const startedAt = useRef<number | null>(null);
 
   const poll = useCallback(async () => {
+    // A slow response or board refresh must not overlap the next interval.
+    if (polling.current) return;
+    polling.current = true;
     try {
-      const { run: next, active: liveActive } = await getScanStatus();
+      const { run: next, active: liveActive, upToDateAt: coverage, checkpointAt: checkpoint } = await getScanStatus();
       setRun(next);
+      setUpToDateAt(coverage);
+      setCheckpointAt(checkpoint);
 
       let busy = liveActive;
 
@@ -130,21 +144,28 @@ export function ScanPanel({
         setBacklog(next.emails_deferred);
       }
 
-      if (wasBusy.current && !busy) {
+      // The scanner commits this counter with each email's tasks. Refresh on
+      // saved work, plus completion, instead of waiting for the whole batch.
+      const version = scanBoardVersion(next);
+      if (version !== lastBoardVersion.current) {
         await refreshBoard();
+        lastBoardVersion.current = version;
       }
-      wasBusy.current = busy;
     } catch {
       // A dropped poll is not worth surfacing: the next is seconds away, and
       // the scan is unaffected by the board losing contact.
+    } finally {
+      polling.current = false;
     }
   }, []);
 
   useEffect(() => {
-    if (!active && !starting) return;
-    const id = setInterval(poll, starting ? STARTING_POLL_MS : POLL_MS);
+    // Sender additions can queue work without pressing Scan now. Notice those
+    // runs too, then switch to the usual live progress cadence.
+    if (paused && !active && !starting) return;
+    const id = setInterval(poll, starting ? STARTING_POLL_MS : active ? POLL_MS : 15000);
     return () => clearInterval(id);
-  }, [active, starting, poll]);
+  }, [active, starting, paused, poll]);
 
   function onScan() {
     setError(null);
@@ -161,7 +182,6 @@ export function ScanPanel({
       startedAt.current = Date.now();
       setStarting(true);
       setActive(true);
-      wasBusy.current = true;
     });
   }
 
@@ -188,7 +208,7 @@ export function ScanPanel({
           <button
             type="button"
             onClick={onScan}
-            disabled={active || pending}
+            disabled={active || pending || paused}
             aria-busy={active || pending}
             className="btn disabled:cursor-not-allowed disabled:opacity-60"
           >
@@ -197,15 +217,14 @@ export function ScanPanel({
 
           {!active && !starting && (
             <span className="muted text-xs">
-              {backlog > 0
-                ? `${backlog} email${backlog === 1 ? "" : "s"} not scanned yet`
-                : "Inbox is up to date"}
+              {inboxStatusText(run, backlog, upToDateAt, paused)}
             </span>
           )}
 
           {checkingOnly && (
-            <span className="muted text-xs">Checking for new mail…</span>
+            <span className="muted text-xs">Checking approved senders…</span>
           )}
+          {following && run?.scan_kind === "backfill" && <span className="muted text-xs">Scanning past 3 days</span>}
         </div>
 
         {hasWork && run && (
@@ -238,6 +257,8 @@ export function ScanPanel({
           )}
         </div>
       )}
+
+      <ScanCheckpoint checkpointAt={checkpointAt} enabled={checkpointEnabled} onSaved={setCheckpointAt} />
 
       {error && (
         <p className="mt-2 text-xs text-[#b91c1c] dark:text-[#f87171]">{error}</p>

@@ -524,10 +524,8 @@ def worker(once: bool) -> None:
 def scan(limit: int | None, dry_run: bool, user_email: str | None) -> None:
     """Fetch new mail and extract tasks.
 
-    Without --user this is the original single-user scan: it reads token.json
-    and writes rows with no owner. With it, the account's stored Gmail grant is
-    used and everything written belongs to them — the same path the worker
-    takes, runnable by hand for one account.
+    Requires --user so the scan uses that account's stored Gmail grant and
+    approved sender list, matching the worker.
     """
 
     def start(total: int, skipped: int, per_minute: int, eta_seconds: float) -> None:
@@ -551,6 +549,8 @@ def scan(limit: int | None, dry_run: bool, user_email: str | None) -> None:
 
     try:
         settings = load_settings()
+        if not user_email:
+            raise ConfigError("Use scan --user <your email> so the approved sender list can be applied.")
         scan_user = _resolve_scan_user(settings, user_email) if user_email else None
         summary = run_scan(
             settings,

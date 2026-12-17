@@ -3,10 +3,11 @@ import { Board } from "@/components/Board";
 import { FilterBar } from "@/components/FilterBar";
 import { ReconnectNotice } from "@/components/ReconnectNotice";
 import { ScanPanel } from "@/components/ScanPanel";
+import { SenderWhitelist } from "@/components/SenderWhitelist";
 import { SetupNotice } from "@/components/SetupNotice";
-import { fetchGmailAccount } from "@/lib/accounts";
+import { fetchApprovedSenders, fetchGmailAccount } from "@/lib/accounts";
 import { requireUser } from "@/lib/auth";
-import { fetchLastMeasuredScan, fetchLastScan, fetchTasks } from "@/lib/queries";
+import { fetchInboxUpToDateAt, fetchLastMeasuredScan, fetchLastScan, fetchTasks } from "@/lib/queries";
 import { isConfigured } from "@/lib/supabase";
 import { relativeTime, type Status, type Task } from "@/lib/types";
 
@@ -45,12 +46,16 @@ export default async function BoardPage({
   let lastScan: Awaited<ReturnType<typeof fetchLastScan>>;
   let measuredScan: Awaited<ReturnType<typeof fetchLastMeasuredScan>>;
   let account: Awaited<ReturnType<typeof fetchGmailAccount>>;
+  let senders: Awaited<ReturnType<typeof fetchApprovedSenders>>;
+  let upToDateAt: string | null;
   try {
-    [tasks, lastScan, measuredScan, account] = await Promise.all([
+    [tasks, lastScan, measuredScan, account, senders, upToDateAt] = await Promise.all([
       fetchTasks(user.id, { statuses, category: params.category }),
       fetchLastScan(user.id),
       fetchLastMeasuredScan(user.id),
       fetchGmailAccount(user.id),
+      fetchApprovedSenders(user.id),
+      fetchInboxUpToDateAt(user.id),
     ]);
   } catch (error) {
     return (
@@ -96,10 +101,16 @@ export default async function BoardPage({
         </div>
       )}
 
+      <SenderWhitelist senders={senders} connected={Boolean(account)} />
+
       <div className="mb-4">
         <ScanPanel
           initial={lastScan}
           initialBacklog={measuredScan?.emails_deferred ?? 0}
+          initialUpToDateAt={upToDateAt}
+          initialCheckpointAt={account?.scan_checkpoint_at ?? null}
+          checkpointEnabled={Boolean(account)}
+          paused={senders.length === 0}
         />
       </div>
 
@@ -107,7 +118,7 @@ export default async function BoardPage({
         <FilterBar category={params.category} showAll={showAll} />
       </div>
 
-      {tasks.length === 0 ? (
+      {tasks.length === 0 && (
         <SetupNotice
           title={params.category ? "No tasks in this category" : "No tasks yet"}
           detail={
@@ -121,9 +132,8 @@ export default async function BoardPage({
               : ["Press Scan now above", "Give it a minute to read your inbox"]
           }
         />
-      ) : (
-        <Board tasks={tasks} now={now} />
       )}
+      <Board tasks={tasks} now={now} />
     </main>
   );
 }

@@ -74,6 +74,11 @@ def apply_through(last_name: str) -> None:
 print("\nMigrations before ownership is mandatory")
 apply_through("004_gmail_accounts.sql")
 check("001-004 apply to an empty database", True)
+with db.connect(S) as conn:
+    conn.execute((db.MIGRATIONS_DIR / "006_sender_whitelist.sql").read_text())
+    conn.execute((db.MIGRATIONS_DIR / "007_scan_checkpoint.sql").read_text())
+    conn.execute((db.MIGRATIONS_DIR / "008_task_deletion.sql").read_text())
+    conn.commit()
 
 def mail(mid, thread, subject):
     return EmailMessage(
@@ -490,6 +495,121 @@ with db.connect(S) as conn:
     check("...and stays scoped to its owner",
           db.seen_message_ids(conn, ["post-005"], ALICE) == {"post-005"}
           and db.seen_message_ids(conn, ["post-005"], BOB) == set())
+
+    print("\nSender whitelist")
+    check("existing accounts start with empty lists", db.approved_senders(conn, ALICE) == [])
+    conn.execute("select add_whitelist_senders(%s, %s, true)", (ALICE, ["client@example.com"]))
+    conn.commit()
+    snapshot = db.approved_senders(conn, ALICE)
+    check("adding a sender queues historical mail", len(snapshot) == 1 and snapshot[0].backfill_before is not None)
+    check("sender lists are scoped to their owner", db.approved_senders(conn, BOB) == [])
+    conn.execute("select add_whitelist_senders(%s, %s, false)", (ALICE, ["client@example.com"]))
+    conn.commit()
+    check("duplicates preserve start and pending history", db.approved_senders(conn, ALICE) == snapshot)
+    conn.execute("update sender_whitelist set backfill_before = now() + interval '1 second' where user_id = %s", (ALICE,))
+    conn.commit()
+    db.complete_sender_backfills(conn, ALICE, snapshot)
+    check("an older scan cannot clear a newer request", db.approved_senders(conn, ALICE)[0].backfill_before is not None)
+    current = db.approved_senders(conn, ALICE)
+    db.complete_sender_backfills(conn, ALICE, current)
+    check("a drained historical window is cleared", db.approved_senders(conn, ALICE)[0].backfill_before is None)
+    before = db.last_covered_epoch(conn, ALICE)
+    rid = db.start_scan_run(conn, user_id=ALICE, scan_kind="backfill")
+    db.set_scan_workload(conn, rid, total=2, backlog=5)
+    workload = conn.execute("select progress_total, backlog_total from scan_runs where id = %s", (rid,)).fetchone()
+    check("batch progress and matching backlog are separate", workload == {"progress_total": 2, "backlog_total": 5})
+    db.finish_scan_run(conn, rid, emails_seen=0, emails_skipped=0, tasks_created=0,
+                       tasks_updated=0, covered_through_epoch=2000000000)
+    check("historical runs cannot affect the normal checkpoint", db.last_covered_epoch(conn, ALICE) == before)
+    try:
+        conn.execute("select add_whitelist_senders(%s, %s, false)",
+                     (ALICE, [f"sender{i}@example.com" for i in range(100)]))
+        conn.commit()
+        check("sender limit is enforced atomically", False)
+    except Exception as exc:
+        conn.rollback()
+        check("sender limit is enforced atomically", "100 senders" in str(exc))
+    check("a failed batch leaves the list unchanged", len(db.approved_senders(conn, ALICE)) == 1)
+    check("whitelist RLS is enabled", conn.execute(
+        "select relrowsecurity from pg_class where oid='sender_whitelist'::regclass").fetchone()["relrowsecurity"])
+    conn.execute("do $$ begin if not exists (select 1 from pg_roles where rolname='whitelist_reader') then create role whitelist_reader nologin; end if; end $$")
+    conn.execute("grant usage on schema public to whitelist_reader")
+    conn.execute("grant select on sender_whitelist to whitelist_reader")
+    conn.commit()
+    conn.execute("set local role whitelist_reader")
+    check("a role without server privileges cannot see any senders", conn.execute(
+        "select count(*) as n from sender_whitelist").fetchone()["n"] == 0)
+    conn.rollback()
+    check("the whitelist mutation is not publicly executable", not conn.execute(
+        "select has_function_privilege('whitelist_reader', 'add_whitelist_senders(uuid,text[],boolean)', 'execute') as allowed"
+    ).fetchone()["allowed"])
+
+    print("\nEditable scan checkpoint")
+    epoch, version, override = db.scan_checkpoint(conn, ALICE)
+    bobs_checkpoint = db.scan_checkpoint(conn, BOB)
+    check("the last successful checkpoint seeds the saved default", epoch == before and not override)
+    conn.execute("update gmail_accounts set scan_checkpoint_at = to_timestamp(1700000000), "
+                 "scan_checkpoint_override = true, scan_checkpoint_version = gen_random_uuid() where user_id = %s", (ALICE,))
+    conn.commit()
+    chosen, selected_version, override = db.scan_checkpoint(conn, ALICE)
+    check("a selected checkpoint can move backwards", chosen == 1700000000 and override)
+    check("editing does not change another user's checkpoint", db.scan_checkpoint(conn, BOB) == bobs_checkpoint)
+    rid = db.start_scan_run(conn, user_id=ALICE)
+    db.finish_scan_run(conn, rid, emails_seen=0, emails_skipped=0, tasks_created=0, tasks_updated=0,
+                       covered_through_epoch=1800000010, checkpoint_version=version)
+    check("an older in-flight scan cannot overwrite a user edit", db.scan_checkpoint(conn, ALICE) == (chosen, selected_version, True))
+    for kind, error, covered, deferred in [('normal', 'failed', None, 0), ('normal', None, None, 5), ('backfill', None, 1800000020, 0)]:
+        rid = db.start_scan_run(conn, user_id=ALICE, scan_kind=kind)
+        db.finish_scan_run(conn, rid, emails_seen=0, emails_skipped=0, tasks_created=0, tasks_updated=0,
+                           covered_through_epoch=covered, checkpoint_version=selected_version,
+                           error=error, emails_deferred=deferred)
+        check(f"{kind} error={error} deferred={deferred} keeps the selected checkpoint",
+              db.scan_checkpoint(conn, ALICE) == (chosen, selected_version, True))
+    rid = db.start_scan_run(conn, user_id=ALICE)
+    db.finish_scan_run(conn, rid, emails_seen=0, emails_skipped=0, tasks_created=0, tasks_updated=0,
+                       covered_through_epoch=1800000030, checkpoint_version=selected_version)
+    check("a successful full scan saves its checkpoint as the next default",
+          db.scan_checkpoint(conn, ALICE) == (1800000030, selected_version, False))
+    rid = db.start_scan_run(conn, user_id=ALICE)
+    db.finish_scan_run(conn, rid, emails_seen=0, emails_skipped=0, tasks_created=0, tasks_updated=0,
+                       covered_through_epoch=1800000020, checkpoint_version=selected_version)
+    check("a slower old run cannot move the saved default backwards",
+          db.scan_checkpoint(conn, ALICE) == (1800000030, selected_version, False))
+
+    print("\nLive board refresh visibility")
+    rid = db.start_scan_run(conn, user_id=ALICE)
+    eid = db.upsert_email(conn, mail("live-refresh", "live-refresh-thread", "New request"), True, ALICE)
+    tid, _ = db.upsert_task(conn, eid, task("Refresh live board", "high", "high"),
+                            fingerprint("Refresh live board", "live-refresh-thread"), ALICE)
+    db.update_scan_totals(conn, rid, emails_seen=1, tasks_created=1, tasks_updated=0)
+    with db.connect(S) as reader:
+        check("refresh counter is invisible before the email commits", reader.execute(
+            "select emails_seen from scan_runs where id = %s", (rid,)).fetchone()["emails_seen"] == 0)
+        check("tasks are invisible before the email commits", db.get_task(reader, str(tid), ALICE) is None)
+    conn.commit()
+    with db.connect(S) as reader:
+        live = reader.execute("select emails_seen, tasks_created, finished_at from scan_runs where id = %s", (rid,)).fetchone()
+        check("saved email count is visible while the scan is still running", live["emails_seen"] == 1 and live["finished_at"] is None)
+        check("the new task and counter become visible together", live["tasks_created"] == 1 and db.get_task(reader, str(tid), ALICE) is not None)
+
+    print("\nDelete from the board and undo")
+    conn.execute("update tasks set deleted_at = now(), manually_edited = true "
+                 "where id = %s and user_id = %s", (tid, ALICE))
+    conn.commit()
+    deleted_at = conn.execute("select deleted_at from tasks where id = %s", (tid,)).fetchone()["deleted_at"]
+    check("deleted tasks are hidden from details", db.get_task(conn, str(tid), ALICE) is None)
+    check("deleted tasks are hidden from the board worklist", tid not in {t["id"] for t in db.list_tasks(conn, user_id=ALICE)})
+    check("deleted tasks are excluded from file backfills", tid not in {t["id"] for t in db.tasks_needing_files(conn, ALICE)})
+    same_id, created = db.upsert_task(conn, eid, task("Refresh live board", "low", "low"),
+                                    fingerprint("Refresh live board", "live-refresh-thread"), ALICE)
+    conn.commit()
+    check("a scan cannot recreate a deleted task", same_id == tid and not created and db.get_task(conn, str(tid), ALICE) is None)
+    result = conn.execute("update tasks set deleted_at = null where id = %s and user_id = %s returning id", (tid, BOB)).fetchall()
+    conn.commit()
+    check("another user cannot undo the deletion", not result and db.get_task(conn, str(tid), ALICE) is None)
+    conn.execute("update tasks set deleted_at = null where id = %s and user_id = %s and deleted_at = %s", (tid, ALICE, deleted_at))
+    conn.commit()
+    check("undo restores the original task", db.get_task(conn, str(tid), ALICE) is not None)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

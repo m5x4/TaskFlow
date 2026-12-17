@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --experimental-strip-types test_types.mts && node --experimental-strip-types test_crypto.mts"
+    "test": "node --experimental-strip-types test_types.mts && node --experimental-strip-types test_crypto.mts && node --experimental-strip-types test_gmailGrant.mts && node --experimental-strip-types test_whitelist.mts && node --experimental-strip-types test_scanStatus.mts && node --experimental-strip-types test_checkpoint.mts"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.4",

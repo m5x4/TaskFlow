@@ -2,6 +2,14 @@ import "server-only";
 
 import { getSupabase } from "./supabase";
 import { encryptToken } from "./tokenCrypto";
+import type { ApprovedSender } from "./whitelist";
+
+export async function fetchApprovedSenders(uid: string): Promise<ApprovedSender[]> {
+  const { data, error } = await getSupabase().from("sender_whitelist")
+    .select("email, added_at, backfill_before").eq("user_id", uid).order("email");
+  if (error) throw new Error(`Could not load approved senders: ${error.message}`);
+  return data ?? [];
+}
 
 /**
  * The gmail_accounts table — stored Gmail grants.
@@ -20,10 +28,11 @@ export type GmailAccount = {
   needs_reconsent: boolean;
   scan_enabled: boolean;
   scan_requested_at: string | null;
+  scan_checkpoint_at: string | null;
 };
 
 const ACCOUNT_SELECT =
-  "user_id, email, needs_reconsent, scan_enabled, scan_requested_at";
+  "user_id, email, needs_reconsent, scan_enabled, scan_requested_at, scan_checkpoint_at";
 
 export async function fetchGmailAccount(
   uid: string,

@@ -39,6 +39,7 @@ export async function fetchTasks(
     .from("tasks")
     .select(TASK_SELECT)
     .eq("user_id", uid)
+    .is("deleted_at", null)
     .in("status", statuses)
     .order("created_at", { ascending: false });
 
@@ -61,6 +62,7 @@ export async function fetchTask(
     .select(TASK_SELECT)
     .eq("id", id)
     .eq("user_id", uid)
+    .is("deleted_at", null)
     .maybeSingle();
 
   if (error) throw new Error(`Could not load task: ${error.message}`);
@@ -75,7 +77,8 @@ export async function fetchStatusCounts(
   const { data, error } = await supabase
     .from("tasks")
     .select("status")
-    .eq("user_id", uid);
+    .eq("user_id", uid)
+    .is("deleted_at", null);
   if (error) throw new Error(`Could not load counts: ${error.message}`);
 
   const counts: Record<string, number> = {};
@@ -87,6 +90,7 @@ export async function fetchStatusCounts(
 }
 
 const SCAN_SELECT = `
+  scan_kind,
   id, user_id, started_at, finished_at, emails_seen, tasks_created, error,
   progress_current, progress_total, progress_subject, heartbeat_at,
   backlog_total, emails_deferred
@@ -104,6 +108,26 @@ export async function fetchLastScan(uid: string): Promise<ScanRun | null> {
 
   if (error) throw new Error(`Could not load scan history: ${error.message}`);
   return (data as ScanRun) ?? null;
+}
+
+/** Coverage is the scan's captured boundary, not when a long run finished. */
+export async function fetchInboxUpToDateAt(uid: string): Promise<string | null> {
+  const { data, error } = await getSupabase()
+    .from("scan_runs")
+    .select("covered_through_epoch")
+    .eq("user_id", uid)
+    .eq("scan_kind", "normal")
+    .is("error", null)
+    .not("finished_at", "is", null)
+    .not("covered_through_epoch", "is", null)
+    .eq("emails_deferred", 0)
+    .order("covered_through_epoch", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(`Could not load inbox coverage: ${error.message}`);
+  if (data?.covered_through_epoch == null) return null;
+  const time = new Date(Number(data.covered_through_epoch) * 1000);
+  return Number.isFinite(time.getTime()) ? time.toISOString() : null;
 }
 
 /**

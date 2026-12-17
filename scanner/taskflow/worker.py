@@ -61,6 +61,7 @@ class Candidate:
     last_started_at: datetime | None
     last_finished_at: datetime | None
     last_heartbeat_at: datetime | None
+    has_senders: bool = True
 
     @property
     def is_running(self) -> bool:
@@ -76,6 +77,8 @@ class Candidate:
         return _age_seconds(beat) < STALE_RUN_SECONDS
 
     def is_due(self, *, interval_seconds: int) -> bool:
+        if not self.has_senders:
+            return False
         if self.is_running:
             return False
         if self.last_started_at is None:
@@ -106,6 +109,7 @@ def load_candidates(conn) -> list[Candidate]:
             last_started_at=row["last_started_at"],
             last_finished_at=row["last_finished_at"],
             last_heartbeat_at=row["last_heartbeat_at"],
+            has_senders=row["has_senders"],
         )
         for row in db.list_scan_candidates(conn)
     ]
@@ -307,6 +311,7 @@ def run_worker(settings: Settings, *, once: bool = False) -> None:
             with db.connect(settings) as conn:
                 while True:
                     run_cycle(settings, conn, limiter)
+                    conn.commit()
                     if once:
                         return
                     time.sleep(settings.worker_poll_seconds)
