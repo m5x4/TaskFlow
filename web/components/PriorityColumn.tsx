@@ -19,6 +19,8 @@ export function PriorityColumn({
   onDragLeave,
   onDrop,
   onNudge,
+  onDelete,
+  onDone,
 }: {
   bucket: Bucket;
   label: string;
@@ -33,6 +35,8 @@ export function PriorityColumn({
   onDragLeave: (bucket: Bucket) => void;
   onDrop: (bucket: Bucket, id: string) => void;
   onNudge: (id: string, delta: -1 | 1) => void;
+  onDelete: (id: string) => void;
+  onDone: (id: string) => void;
 }) {
   return (
     <section className="flex min-w-0 flex-col gap-3">
@@ -93,6 +97,8 @@ export function PriorityColumn({
               onDragStart={onDragStart}
               onDragEnd={onDragEnd}
               onNudge={onNudge}
+              onDelete={onDelete}
+              onDone={onDone}
             />
           ))
         )}

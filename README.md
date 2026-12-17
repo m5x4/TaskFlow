@@ -121,8 +121,8 @@ npm install
 
 ```bash
 cd scanner
-.venv/bin/python -m taskflow scan --dry-run --limit 5   # preview, writes nothing
-.venv/bin/python -m taskflow scan                       # for real
+.venv/bin/python -m taskflow scan --user you@example.com --dry-run --limit 5
+.venv/bin/python -m taskflow scan --user you@example.com
 ```
 
 ```bash
@@ -167,7 +167,74 @@ completed run — the part of the Gmail window that `MAX_EMAILS_PER_SCAN` cut
 off. It is measured at scan time, not live: only the scanner has Gmail
 credentials.
 
+New tasks appear during a scan: each email, its tasks, and the saved-email
+counter are committed together. The board checks every two seconds while a
+scan is active and refreshes when that counter changes, preserving the current
+filters. A later failed email does not hide tasks already saved. Idle boards
+check every 15 seconds so scans started in the background are picked up too.
+
 ---
+
+## Deleting tasks
+
+Hover over an open or in-progress board card to reveal **✓ Mark as done**
+beside its delete button. It completes the task without opening its details.
+Completed tasks leave the default board and remain available through
+**Show done & dismissed**. In that view the card stays visible with a Done badge.
+
+Each board card has a **×** delete button that appears on hover or keyboard
+focus. The task disappears immediately and a bottom-left **Undo** notice lets you restore it
+without opening the detail page. The notice disappears after 5 seconds; its
+timer pauses while hovered, focused, or restoring a task. Deletion retains a
+hidden record so later scans do not recreate the task. Its source email and
+file suggestions are preserved.
+
+## Approved senders
+
+Use **Senders to scan** on the board to add exact email addresses. You can
+paste several addresses separated by commas, spaces, or new lines, up to 100
+per account. An empty list pauses scanning. Removing a sender keeps existing
+tasks and takes effect on the next scan.
+
+By default, a new sender is scanned from the moment you add them. Select
+**Also scan the past 3 days for new senders** when adding addresses, or use
+**Scan past 3 days** beside an existing sender. This queues a separate, fixed
+72-hour window ending when you request it. It resumes across batches and daily
+quotas, skips already processed messages, and never changes the normal scan
+checkpoint. A pending window stays queued after a failed scan.
+
+Gmail search filters senders before any bodies are downloaded. The scanner
+then checks the exact From address and arrival time using metadata before
+reading a body or sending it to Gemini. Spam and trash remain excluded;
+approved senders are included even in Promotions. Other `GMAIL_QUERY` filters
+still apply. List changes apply to the next scan, including historical scans.
+
+All scanner entry points enforce the list. Manual scans now require an account:
+
+```bash
+cd scanner
+.venv/bin/python -m taskflow scan --user you@example.com
+.venv/bin/python -m taskflow scan --user you@example.com --dry-run --limit 5
+```
+
+Migration `006_sender_whitelist.sql` adds the list and historical scan tracking.
+Apply it with `python -m taskflow init-db` and restart the worker when upgrading.
+Existing accounts start with empty lists; no senders are approved automatically.
+Google's read-only Gmail permission is still required.
+
+**Scan emails since** lets you choose and save a date and time in Singapore
+time, then press **Scan now**. This saved checkpoint is used by scheduled and
+manual scans too. An explicitly chosen earlier checkpoint includes older mail
+from your current approved senders, even if they were added more recently;
+already processed messages are skipped. Choosing a later checkpoint intentionally
+starts after earlier mail.
+
+After a successful full normal scan, its coverage checkpoint becomes the next
+saved default. Failed scans, capped batches and three-day catch-up scans do not
+move the saved date. A date changed while a scan is running applies to the next
+scan and cannot be overwritten by that older run. The **Inbox up to date as of**
+timestamp continues to describe verified scan coverage, independently of the
+date you select.
 
 ## File suggestions
 

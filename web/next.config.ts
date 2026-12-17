@@ -7,6 +7,7 @@ const nextConfig: NextConfig = {
   // out of `env` here (and reading it only inside server code) is what makes
   // that true — see lib/supabase.ts.
   reactStrictMode: true,
+  devIndicators: false,
 
   // Without this, Next walks up and finds an unrelated lockfile in the home
   // directory and infers the wrong workspace root.

@@ -133,7 +133,7 @@ export default async function BoardPage({
           }
         />
       )}
-      <Board tasks={tasks} now={now} />
+      <Board tasks={tasks} now={now} showAll={showAll} />
     </main>
   );
 }
